@@ -952,7 +952,7 @@ def top_names(gh: GitHub, workdir: Path) -> list[str]:
     The manifest and the database go to a new directory in `workdir`, which is removed
     before this returns, and the database is checked against its entry (see
     `fetch_assets`). Raises PriorStateError when the stream has not published, when its
-    manifest lists no serving database, and when the file does not match its entry,
+    manifest lists no serving database, and when no copy of it matches its entry,
     GitHubError for a request that failed, ZstdError or EOFError for a file that matches
     its entry but does not expand, OSError when the file cannot be written, and
     ValueError for a manifest that cannot be read and a database whose set cannot be

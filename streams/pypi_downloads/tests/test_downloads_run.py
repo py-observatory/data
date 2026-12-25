@@ -975,17 +975,15 @@ def test_a_publish_stopped_after_the_serving_rename_is_healed_by_the_next(
         stream.run("2026-11-12T09:00:00Z")
 
     # The new serving database holds its name, and the live manifest still names the
-    # old one, which is under a swap name. Only a publish puts it back.
+    # old one, which is under a swap name. The next run finds it there and updates it,
+    # and its publish puts the release back.
     assert stream.unlike_manifest() == sorted([STATE, DELTA, SERVING])
 
     healed = stream.run("2026-11-13T09:00:00Z")
 
     assert healed.counted == ["2026-11-11"]
     assert healed.reused == ["2026-11-10"]
-    assert healed.serving == "rebuilt"
-    assert (healed.serving_reason or "").startswith(
-        f"the prior {SERVING} could not be read: {SERVING} in {CURRENT} has sha256 "
-    )
+    assert (healed.serving, healed.serving_reason) == ("updated", None)
     assert stream.unlike_manifest() == []
     check(stream.open(CURRENT, SERVING), stream.open(CURRENT, STATE))
 
@@ -993,6 +991,29 @@ def test_a_publish_stopped_after_the_serving_rename_is_healed_by_the_next(
 
     assert (after.serving, after.serving_reason) == ("updated", None)
     assert stream.unlike_manifest() == []
+    db = stream.open(CURRENT, SERVING)
+    state = stream.open(CURRENT, STATE)
+    check(db, state)
+    assert folded_days(db) == counted_days(state)
+
+
+def test_a_prior_serving_database_that_cannot_be_read_is_rebuilt(tmp_path, monkeypatch):
+    stream = Stream(tmp_path)
+    stream.bootstrap(BOOTSTRAP_AT)
+
+    def refuse_the_serving_database(gh, assets, workdir, **options):
+        if assets[0].name == SERVING:
+            raise PriorStateError(f"{CURRENT} holds no copy of {SERVING}")
+        return fetch_assets(gh, assets, workdir, **options)
+
+    monkeypatch.setattr(run_module, "fetch_assets", refuse_the_serving_database)
+
+    report = stream.run("2026-11-12T09:00:00Z")
+
+    assert (report.serving, report.serving_reason) == (
+        "rebuilt",
+        f"the prior {SERVING} could not be read: {CURRENT} holds no copy of {SERVING}",
+    )
     db = stream.open(CURRENT, SERVING)
     state = stream.open(CURRENT, STATE)
     check(db, state)

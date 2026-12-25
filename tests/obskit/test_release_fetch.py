@@ -904,8 +904,14 @@ REFUSED = {
         {"tag": "example-month-2026-10"},
         "no release example-month-2026-10",
     ),
-    "no asset": ({"name": "example-delta-x.db.zst"}, "holds no example-delta-x.db.zst"),
-    "other bytes": ({"asset_sha256": "0" * 64}, f"gives {DAY} the sha256 0000"),
+    "no asset": (
+        {"name": "example-delta-x.db.zst"},
+        "holds no copy of example-delta-x.db.zst",
+    ),
+    "other bytes": (
+        {"asset_sha256": "0" * 64},
+        f"holds no copy of {DAY} with sha256 0000",
+    ),
     "other database": ({"db_sha256": "0" * 64}, f"{DAY} in {NOVEMBER} expands to"),
 }
 
@@ -924,11 +930,27 @@ def test_fetch_assets_refuses_an_asset_that_is_missing_or_differs(
 
     if case == "no release":
         assert isinstance(caught.value.__cause__, NotFound), "the 404 is the evidence"
-    if case in ("no release", "no asset"):
+    if case != "other database":
         # Every asset is found before any is downloaded, so a missing one costs no
         # download of the others.
         assert downloaded(fake) == []
     assert {method for method, _, _ in fake.calls} == {"GET"}
+
+
+def test_fetch_assets_finds_what_a_publish_replaced_since(gh, fake, tmp_path, workdir):
+    # Another job's publish swaps the release between a reader's manifest and its
+    # downloads. The bytes that the manifest names are then the swap-prev- copy.
+    src = tmp_path / "src"
+    name = "example-state.db.zst"
+    old, entry = pack(src / "old", name, b"old" * 1000, tag=TAG, role="state")
+    new, _ = pack(src / "new", name, b"new" * 1000, tag=TAG, role="state")
+    seed_release(gh, fake, TAG, {name: new, f"swap-prev-{name}": old})
+
+    [path] = fetch_assets(gh, [entry], workdir)
+
+    assert path == workdir / "example-state.db"
+    assert path.read_bytes() == b"old" * 1000
+    assert contents(workdir) == ["example-state.db"]
 
 
 def test_fetch_assets_lets_a_transient_failure_through(gh, fake, tmp_path, workdir):

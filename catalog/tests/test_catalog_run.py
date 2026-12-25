@@ -671,6 +671,40 @@ def test_a_stream_that_fails_to_stage_is_carried(gh, fake, tmp_path, broken, err
     assert not (workdir / "osv-pypi").exists()
 
 
+def test_a_stream_that_publishes_during_the_build_is_read_as_it_was(
+    gh, fake, tmp_path, monkeypatch
+):
+    registry(gh, FIRST, "foo")
+    osv(gh, FIRST, "PYSEC-1")
+    downloads(gh, FIRST, "foo")
+    run(gh, tmp_path, T0, bootstrap=True)
+    osv(gh, SECOND, "PYSEC-1", "PYSEC-2")
+    read_streams = catalog_run._read_streams
+
+    def read_then_publish(*args):
+        reads = read_streams(*args)
+        osv(gh, SECOND, "PYSEC-1", "PYSEC-2", "PYSEC-3")
+        return reads
+
+    monkeypatch.setattr(catalog_run, "_read_streams", read_then_publish)
+
+    # The build reads what the manifest that it read names, and the next run finds the
+    # new publish.
+    assert run(gh, tmp_path, T0 + 24 * HOUR) == report(
+        built=True, reason="inputs changed"
+    )
+    ids = "SELECT id FROM advisory ORDER BY id"
+    assert select(serving_db(fake, tmp_path), ids) == [("PYSEC-1",), ("PYSEC-2",)]
+
+    monkeypatch.setattr(catalog_run, "_read_streams", read_streams)
+    run(gh, tmp_path, T0 + 26 * HOUR)
+    assert select(serving_db(fake, tmp_path), ids) == [
+        ("PYSEC-1",),
+        ("PYSEC-2",),
+        ("PYSEC-3",),
+    ]
+
+
 def test_each_stream_says_whether_its_data_is_complete(gh, fake, tmp_path):
     # The registry's sweep has not read every project yet, and the downloads stream's
     # backfill has years to go.
