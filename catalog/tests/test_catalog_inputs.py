@@ -106,7 +106,7 @@ class Stream:
         return self._entry(
             f"{self.id}-state-base-{month}.db.zst",
             self._month_tag(month),
-            role="public",
+            role="state",
             tables=tables_of(self.state_tables, 900),
             period=month,
             closed=True,
@@ -629,6 +629,21 @@ def test_pin_assets_name_what_rebuilds_the_day():
     ]
 
 
+def test_pin_assets_find_a_base_copy_from_before_the_state_gained_a_table():
+    # A base copy is never replaced, so a table that the state gains during a month is
+    # in the state and not in the month's base copy.
+    grown = replace(
+        REGISTRY, state_tables=(*REGISTRY.state_tables, "owners_current")
+    ).state()
+    manifest = changed(registry_on_2026_11_04(), REGISTRY.state(), tables=grown.tables)
+    before = registry_on_2026_11_04()
+
+    for day in (date(2026, 11, 2), date(2026, 11, 3)):
+        pinned = pin_assets(manifest, REGISTRY_TABLES, day)
+        assert pinned == pin_assets(before, REGISTRY_TABLES, day)
+        assert names(pinned)[0] == "pypi-registry-state-base-2026-11.db.zst"
+
+
 def test_pin_assets_name_create_once_assets_only():
     # The pin is for the day that is still open. The open delta is of that day, but each
     # run adds to it and replaces it, so a pin that named it would stop being true.
@@ -750,11 +765,11 @@ PIN_REFUSED = [
         changed(
             registry_on_2026_11_04(),
             REGISTRY.base("2026-11"),
-            tables=tables_of(("meta", "projects"), 900),
+            tables=tables_of(("meta", "projects", "files"), 900),
         ),
         date(2026, 11, 2),
         "no closed base copy of 2026-11",
-        id="a month asset with other tables than the state's",
+        id="a month asset with a table that the state lacks",
     ),
     pytest.param(
         with_assets(
