@@ -16,21 +16,23 @@ from pathlib import Path
 
 import pytest
 
-from obskit.manifest import Asset, Manifest, Watermark, producer
-from obskit.release import publish_current
-from obskit.zst import compress_file, sha256_file
+from obskit.zst import compress_file
 from pypi_registry.run import SLICES, StatusReport, in_slot
 from pypi_registry.simple import ROOT_URL, project_url
 from run_helpers import (
     CURRENT,
     DELTA,
-    REPO,
+    DOWNLOADS_CURRENT,
+    SERVING,
     STATE,
     Stream,
     meta_of,
     page,
     project_rows,
+    publish_downloads,
+    publish_sets,
     restored_differences,
+    serving_db,
     written,
 )
 
@@ -42,17 +44,6 @@ SWEPT_AT = f"{DAY}T08:00:00Z"
 EARLIER = f"{DAY}T10:00:00Z"
 RUN_AT = f"{DAY}T12:00:00Z"
 LATER = f"{DAY}T18:00:00Z"
-
-# The downloads stream's release and its serving database, which holds the sets.
-DOWNLOADS = "pypi-downloads"
-DOWNLOADS_CURRENT = "pypi-downloads-current"
-SERVING = "pypi-downloads-serving.db.zst"
-# The serving database's table of the sets, as the downloads stream makes it.
-TOP_SET = """
-CREATE TABLE top_set (year INTEGER NOT NULL, project_id INTEGER NOT NULL,
-    name TEXT NOT NULL, entered INTEGER NOT NULL, rank INTEGER NOT NULL,
-    PRIMARY KEY (year, project_id)) WITHOUT ROWID
-"""
 
 
 def slice_names(slot: int, count: int) -> list[str]:
@@ -76,73 +67,6 @@ def swept(tmp_path: Path, pages: list[dict]) -> Stream:
     stream.sweep(SWEPT_AT, pages=pages)
     stream.pypi.requests.clear()
     return stream
-
-
-def serving_db(path: Path, sets: dict[int, list[str]]) -> Path:
-    """A serving database at `path` whose top_set holds each year's names of `sets`,
-    ranked in order, as entered at the year's first close. It has none of the other
-    tables, which the pass does not read."""
-    rows = [
-        (year, rank, name, (year - 1) * 100 + 12, rank)
-        for year, names in sets.items()
-        for rank, name in enumerate(names, start=1)
-    ]
-    with closing(sqlite3.connect(path)) as db:
-        db.execute(TOP_SET)
-        db.executemany("INSERT INTO top_set VALUES (?, ?, ?, ?, ?)", rows)
-        db.commit()
-    return path
-
-
-def publish_downloads(
-    stream: Stream,
-    db: Path,
-    name: str = SERVING,
-    damage: Callable[[bytes], bytes] | None = None,
-) -> None:
-    """Publish pypi-downloads-current on the stream's fake GitHub with the file `db`,
-    compressed, as its asset `name`, which is all that its manifest lists. With
-    `damage`, the compressed bytes are put through it, and the entry gives the damaged
-    bytes' sha256, as a stream that published a damaged file would: the download then
-    matches its entry, and only expanding it fails."""
-    packed = stream.folder("downloads") / name
-    compress_file(db, packed)
-    if damage is not None:
-        packed.write_bytes(damage(packed.read_bytes()))
-    entry = Asset(
-        name=name,
-        tag=DOWNLOADS_CURRENT,
-        role="public",
-        format="sqlite+zstd",
-        asset_bytes=packed.stat().st_size,
-        asset_sha256=sha256_file(packed),
-        db_bytes=db.stat().st_size,
-        db_sha256=sha256_file(db),
-        tables={},
-    )
-    manifest = Manifest(
-        stream=DOWNLOADS,
-        producer=producer(REPO),
-        generated_at=BOOTSTRAP,
-        complete=False,
-        coverage={},
-        data_through=Watermark(DAY, "day"),
-        cursor=None,
-        licences=[],
-        assets=[entry],
-    )
-    publish_current(stream.gh, DOWNLOADS, [packed], manifest, bootstrap=True)
-
-
-def publish_sets(
-    stream: Stream,
-    sets: dict[int, list[str]],
-    damage: Callable[[bytes], bytes] | None = None,
-) -> None:
-    """Publish the downloads stream's serving database with the sets `sets`, its
-    compressed bytes put through `damage` when it is given (see `publish_downloads`)."""
-    made = stream.folder("made") / SERVING.removesuffix(".zst")
-    publish_downloads(stream, serving_db(made, sets), damage=damage)
 
 
 def requested(stream: Stream) -> list[str]:

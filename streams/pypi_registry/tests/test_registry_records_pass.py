@@ -23,6 +23,7 @@ from pypi_registry.store import STATE_SCHEMA, open_db
 from run_helpers import (
     CURRENT,
     DELTA,
+    DOWNLOADS_CURRENT,
     NOVEMBER,
     PART_NOVEMBER,
     STATE,
@@ -31,6 +32,7 @@ from run_helpers import (
     meta_of,
     page,
     project_rows,
+    publish_sets,
     release,
     restored_differences,
     versions_of,
@@ -534,6 +536,71 @@ def test_other_runs_carry_the_records_progress(tmp_path):
         processed=1, recorded=1, missing=0, refused=0, left=0
     )
     assert progress(stream) == (None, 0)
+
+
+def test_the_most_downloaded_projects_come_first(tmp_path):
+    names = ["alpha", "beta", "delta", "gamma"]
+    stream = swept(tmp_path, [old_release(name, 10, "1.0") for name in names])
+    # The newest year's set counts, and a name that the registry does not hold does not.
+    publish_sets(stream, {2026: ["beta"], 2027: ["gamma", "unknown", "delta"]})
+
+    report = stream.records(RECORDED_AT, releases=[(name, "1.0") for name in names])
+
+    # Each project is read once: those of the set in name order, then the others.
+    assert requested(stream) == [
+        version_url(name, "1.0") for name in ("delta", "gamma", "alpha", "beta")
+    ]
+    assert report == RecordsReport(
+        processed=4, recorded=4, missing=0, refused=0, left=0
+    )
+    assert progress(stream) == (None, 0)
+    assert restored_differences(stream) == []
+
+
+def test_a_run_that_stops_among_the_most_downloaded_leaves_no_place(tmp_path):
+    names = ["alpha", "beta", "delta", "gamma"]
+    stream = swept(tmp_path, [old_release(name, 10, "1.0") for name in names])
+    publish_sets(stream, {2027: ["delta", "gamma"]})
+
+    # There is time for one project. A place at delta would pass over alpha and beta.
+    report = stream.records(RECORDED_AT, releases=[("delta", "1.0")], max_seconds=0.5)
+
+    assert (report.processed, report.left) == (1, 3)
+    assert progress(stream) == (None, 3)
+
+    # The next run finishes the set, and then has time for the first of the others,
+    # which is where it stops.
+    report = stream.records(
+        "2026-11-02T19:00:00Z",
+        releases=[("gamma", "1.0"), ("alpha", "1.0")],
+        max_seconds=1.5,
+    )
+
+    assert (report.processed, report.left) == (2, 1)
+    assert progress(stream) == ("alpha", 1)
+
+    # The set has had its turn, so a run that goes on from a place does not fetch it.
+    stream.github.calls.clear()
+
+    report = stream.records("2026-11-02T20:00:00Z", releases=[("beta", "1.0")])
+
+    assert (report.processed, report.left) == (1, 0)
+    assert progress(stream) == (None, 0)
+    assert not [url for _, url, _ in stream.github.calls if DOWNLOADS_CURRENT in url]
+    assert requested(stream) == [
+        version_url(name, "1.0") for name in ("delta", "gamma", "alpha", "beta")
+    ]
+
+
+def test_a_set_that_cannot_be_read_leaves_the_pass_in_name_order(tmp_path, capsys):
+    names = ["alpha", "beta"]
+    stream = swept(tmp_path, [old_release(name, 10, "1.0") for name in names])
+
+    report = stream.records(RECORDED_AT, releases=[(name, "1.0") for name in names])
+
+    assert report.recorded == 2
+    assert requested(stream) == [version_url(name, "1.0") for name in names]
+    assert f"has no release {DOWNLOADS_CURRENT}" in capsys.readouterr().err
 
 
 def test_records_never_starts_a_state(tmp_path, monkeypatch):

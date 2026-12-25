@@ -5,17 +5,17 @@ PyPI, with the names of the releases they publish."""
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
 from obskit.github import GitHub
 from obskit.http import Http
-from obskit.manifest import Asset, Manifest, dumps, loads
-from obskit.release import fetch_assets
+from obskit.manifest import Asset, Manifest, Watermark, dumps, loads, producer
+from obskit.release import fetch_assets, publish_current
 from obskit.testing import FakeGitHub, FakeHttp
-from obskit.zst import decompress_file
+from obskit.zst import compress_file, decompress_file, sha256_file
 from opened_connections import OPENED
 from pypi_registry.layout import OPEN_DELTA_DB, STATE_DB, base_state_name, delta_name
 from pypi_registry.run import RecordsReport, RunReport, records, replay, run_once, sweep
@@ -369,3 +369,84 @@ def restored_differences(stream: Stream, *, with_open_delta: bool = True) -> lis
     replay(base_db, deltas if with_open_delta else deltas[:-1])
     with closing(open_db(base_db, STATE_SCHEMA)) as restored:
         return diff_states(restored, state_db)
+
+
+# ---- the downloads stream's sets of the most downloaded projects
+
+# The downloads stream's release and its serving database, which holds the sets.
+DOWNLOADS = "pypi-downloads"
+DOWNLOADS_CURRENT = "pypi-downloads-current"
+SERVING = "pypi-downloads-serving.db.zst"
+# The serving database's table of the sets, as the downloads stream makes it.
+TOP_SET = """
+CREATE TABLE top_set (year INTEGER NOT NULL, project_id INTEGER NOT NULL,
+    name TEXT NOT NULL, entered INTEGER NOT NULL, rank INTEGER NOT NULL,
+    PRIMARY KEY (year, project_id)) WITHOUT ROWID
+"""
+
+
+def serving_db(path: Path, sets: dict[int, list[str]]) -> Path:
+    """A serving database at `path` whose top_set holds each year's names of `sets`,
+    ranked in order, as entered at the year's first close. It has none of the other
+    tables, which the registry does not read."""
+    rows = [
+        (year, rank, name, (year - 1) * 100 + 12, rank)
+        for year, names in sets.items()
+        for rank, name in enumerate(names, start=1)
+    ]
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(TOP_SET)
+        db.executemany("INSERT INTO top_set VALUES (?, ?, ?, ?, ?)", rows)
+        db.commit()
+    return path
+
+
+def publish_downloads(
+    stream: Stream,
+    db: Path,
+    name: str = SERVING,
+    damage: Callable[[bytes], bytes] | None = None,
+) -> None:
+    """Publish pypi-downloads-current on the stream's fake GitHub with the file `db`,
+    compressed, as its asset `name`, which is all that its manifest lists. With
+    `damage`, the compressed bytes are put through it, and the entry gives the damaged
+    bytes' sha256, as a stream that published a damaged file would: the download then
+    matches its entry, and only expanding it fails."""
+    packed = stream.folder("downloads") / name
+    compress_file(db, packed)
+    if damage is not None:
+        packed.write_bytes(damage(packed.read_bytes()))
+    entry = Asset(
+        name=name,
+        tag=DOWNLOADS_CURRENT,
+        role="public",
+        format="sqlite+zstd",
+        asset_bytes=packed.stat().st_size,
+        asset_sha256=sha256_file(packed),
+        db_bytes=db.stat().st_size,
+        db_sha256=sha256_file(db),
+        tables={},
+    )
+    manifest = Manifest(
+        stream=DOWNLOADS,
+        producer=producer(REPO),
+        generated_at=BOOTSTRAP_AT,
+        complete=False,
+        coverage={},
+        data_through=Watermark(BOOTSTRAP_AT[:10], "day"),
+        cursor=None,
+        licences=[],
+        assets=[entry],
+    )
+    publish_current(stream.gh, DOWNLOADS, [packed], manifest, bootstrap=True)
+
+
+def publish_sets(
+    stream: Stream,
+    sets: dict[int, list[str]],
+    damage: Callable[[bytes], bytes] | None = None,
+) -> None:
+    """Publish the downloads stream's serving database with the sets `sets`, its
+    compressed bytes put through `damage` when it is given (see `publish_downloads`)."""
+    made = stream.folder("made") / SERVING.removesuffix(".zst")
+    publish_downloads(stream, serving_db(made, sets), damage=damage)

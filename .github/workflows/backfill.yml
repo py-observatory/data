@@ -9,9 +9,10 @@ name: backfill
 #   1.25 s, so the roughly 930,000 pages take about 78 sweeps, about two weeks. Start it
 #   once by hand, after the registry's bootstrap.
 # - `records` reads the release record of each project's current release that the
-#   registry lacks. It goes at the sweep's pace and stops at the same time, so its
-#   roughly 900,000 requests take about 75 runs. Start it once by hand, after the sweep
-#   has read every project (the registry's manifest says `unswept: 0`).
+#   registry lacks, those of the most downloaded projects first. It goes at the sweep's
+#   pace and stops at the same time, so its roughly 900,000 requests take about 75 runs.
+#   Start it once by hand, after the sweep has read every project (the registry's
+#   manifest says `unswept: 0`).
 #
 # A run exits with 3 when it did some of the work and more is left, and with 0 when the
 # work is done, or when it did none of it: a sweep that read nothing met only pages that
