@@ -19,6 +19,7 @@ STOP_SHARE = 0.98
 NOTICE_HOURS = 48
 """Backfill needs a budget notification for the month newer than this, and a feed with
 none of any month newer than this is taken to be broken."""
+_WEDNESDAY = 2
 PACIFIC = ZoneInfo("America/Los_Angeles")
 """Google's free tier resets with the billing month, which follows this zone."""
 
@@ -70,11 +71,39 @@ def forward_days(counted: set[date], launch: date, today: date) -> list[date]:
     return [day for day in days if day not in counted]
 
 
+def sample_day(year: int, month: int) -> date:
+    """The day that stands for a month until all of it is counted: its second Wednesday.
+
+    Weekdays are alike, and weekends have about two thirds of their downloads. The week
+    from the 8th to the 14th holds fewer holidays than the first and the last."""
+    eighth = date(year, month, 8)
+    return eighth + timedelta(days=(_WEDNESDAY - eighth.weekday()) % 7)
+
+
+def sample_days(counted: set[date], launch: date) -> Iterator[date]:
+    """The sample day of each month before launch's that has no counted day, newest
+    first, down to the first month whose sample day PyPI's table holds."""
+    begun = {(day.year, day.month) for day in counted}
+    month = launch.replace(day=1)
+    while True:
+        month = (month - timedelta(days=1)).replace(day=1)
+        day = sample_day(month.year, month.month)
+        if day < FIRST_DAY:
+            return
+        if (month.year, month.month) not in begun:
+            yield day
+
+
 def backfill_days(counted: set[date], launch: date) -> Iterator[date]:
-    """The uncounted days before launch, newest first, down to the first day."""
+    """The uncounted days before launch: the sample days first (see `sample_days`), so
+    that every month soon has a count, and then each other day, newest first, down to
+    the first day."""
+    samples = list(sample_days(counted, launch))
+    yield from samples
+    taken = counted.union(samples)
     day = launch - timedelta(days=1)
     while day >= FIRST_DAY:
-        if day not in counted:
+        if day not in taken:
             yield day
         day -= timedelta(days=1)
 

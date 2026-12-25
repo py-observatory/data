@@ -37,6 +37,7 @@ from downloads_run_helpers import (
     sealed_name,
     serving_tables,
 )
+from pypi_downloads import plan as plan_module
 from pypi_downloads import run as run_module
 from pypi_downloads import serving as serving_module
 from pypi_downloads.config import STREAM_TOML
@@ -63,6 +64,8 @@ from obskit.sqlite import diff_tables, open_db
 # Most tests start with a bootstrap at this time, whose newest due day is the launch.
 BOOTSTRAP_AT = "2026-11-11T09:00:00Z"
 LAUNCH = date(2026, 11, 9)
+# The months before launch's whose second Wednesday PyPI's table holds: 2016-02 on.
+SAMPLES = 10 * 12 + 9
 # Each execution of the fake counter takes 600 seconds at 4 vCPU and 2 GiB.
 VCPU_SECONDS = 2400.0
 GIB_SECONDS = 1200.0
@@ -178,6 +181,7 @@ def test_bootstrap_counts_the_launch_day_and_publishes_first(tmp_path):
         "days": 1,
         "forward_missing": 0,
         "backfill_left": (LAUNCH - FIRST_DAY).days,
+        "samples_left": SAMPLES,
         "projects": 3,
         "window_days": 1,
         "top_year": None,
@@ -256,16 +260,50 @@ def test_a_bootstrap_held_by_the_budget_starts_no_execution(tmp_path):
 # ---- the runs after it
 
 
+def test_the_backfill_fills_in_every_day_once_each_month_has_a_sample(
+    tmp_path, monkeypatch
+):
+    # A table that begins on 10-12, so that October's is the only sample.
+    monkeypatch.setattr(plan_module, "FIRST_DAY", date(2026, 10, 12))
+    monkeypatch.setattr(run_module, "FIRST_DAY", date(2026, 10, 12))
+    stream = Stream(tmp_path)
+    stream.bootstrap(BOOTSTRAP_AT)
+    assert stream.manifest().coverage["samples_left"] == 1
+    stream.notify(0.0, at="2026-11-12T08:00:00Z")
+
+    # The one day due after launch, the sample, and then the days before launch.
+    report = stream.run("2026-11-12T09:00:00Z", max_seconds=4 * 600 - 1)
+
+    assert report.counted == ["2026-11-10", "2026-10-14", "2026-11-08", "2026-11-07"]
+    coverage = stream.manifest().coverage
+    assert coverage["first_day"] == "2026-11-07"
+    # Of the 26 days from 10-12 to 11-06, the sample is counted.
+    assert (coverage["backfill_left"], coverage["samples_left"]) == (25, 0)
+    assert stream.manifest().complete is False
+
+    # The rest are counted once each, and the sample is not counted again.
+    stream.notify(0.0, at="2026-11-29T08:00:00Z")
+    stream.execution_seconds = 60
+    report = stream.run("2026-11-29T09:00:00Z")
+
+    assert report.held is None
+    assert len(stream.started) == len(set(stream.started))
+    coverage = stream.manifest().coverage
+    assert coverage["first_day"] == "2026-10-12"
+    assert (coverage["backfill_left"], coverage["samples_left"]) == (0, 0)
+    assert stream.manifest().complete is True
+
+
 def test_later_run_counts_forward_days_before_backfill(tmp_path):
     stream = Stream(tmp_path)
     stream.bootstrap(BOOTSTRAP_AT)
     stream.notify(0.0, at="2026-11-13T08:00:00Z")
 
     # Four executions fit in the time: the days after launch first, oldest first, and
-    # then the backfill, newest first.
+    # then the backfill, which begins with a day of each month before launch's.
     report = stream.run("2026-11-13T09:00:00Z", max_seconds=4 * 600 - 1)
 
-    started = ["2026-11-10", "2026-11-11", "2026-11-08", "2026-11-07"]
+    started = ["2026-11-10", "2026-11-11", "2026-10-14", "2026-09-09"]
     assert days_after_bootstrap(stream) == started
     assert report.counted == started
     assert (report.reused, report.failed, report.drift) == ([], [], [])
@@ -280,8 +318,8 @@ def test_later_run_counts_forward_days_before_backfill(tmp_path):
     }
     state = stream.open(CURRENT, STATE)
     assert counted_days(state) == [
-        "2026-11-07",
-        "2026-11-08",
+        "2026-09-09",
+        "2026-10-14",
         "2026-11-09",
         "2026-11-10",
         "2026-11-11",
@@ -289,8 +327,8 @@ def test_later_run_counts_forward_days_before_backfill(tmp_path):
     names = [row[0] for row in state.execute("SELECT execution FROM days ORDER BY seq")]
     assert names == [run["name"] for run in stream.cloud.executions]
     assert {day for day, *_ in counts_rows(stream.open(CURRENT, DELTA))} == {
-        "2026-11-07",
-        "2026-11-08",
+        "2026-09-09",
+        "2026-10-14",
         "2026-11-10",
         "2026-11-11",
     }
@@ -298,13 +336,16 @@ def test_later_run_counts_forward_days_before_backfill(tmp_path):
     assert manifest.data_through == Watermark("2026-11-11", "day")
     assert manifest.coverage == {
         "launch": "2026-11-09",
-        "first_day": "2026-11-07",
+        # The samples stand apart from the days counted in a row up to launch.
+        "first_day": "2026-11-09",
         "last_day": "2026-11-11",
         "days": 5,
         "forward_missing": 0,
-        "backfill_left": (date(2026, 11, 7) - FIRST_DAY).days,
+        "backfill_left": (LAUNCH - FIRST_DAY).days - 2,
+        "samples_left": SAMPLES - 2,
         "projects": 7,
-        "window_days": 5,
+        # The 30 days up to 11-11 hold October's sample and not September's.
+        "window_days": 4,
         "top_year": None,
         "top_set": 0,
     }
@@ -412,9 +453,9 @@ def test_backfill_stops_at_the_budget_line_and_exits_0(tmp_path, monkeypatch, ca
 
     assert stream.main(monkeypatch, at, "run") == 0
 
-    assert days_after_bootstrap(stream) == ["2026-11-10", "2026-11-08"]
+    assert days_after_bootstrap(stream) == ["2026-11-10", "2026-10-14"]
     report = printed_report(capsys)
-    assert report["counted"] == ["2026-11-10", "2026-11-08"]
+    assert report["counted"] == ["2026-11-10", "2026-10-14"]
     assert report["held_kind"] == "line"
     assert report["held"].startswith("vCPU-seconds")
     assert report["usage"]["vcpu_seconds"] == pytest.approx(line + 1200, abs=CONFIG.cpu)
@@ -478,7 +519,7 @@ def test_an_override_clears_a_spend_hold_until_the_cost_rises(tmp_path):
     # The clearance is published, so the next run counts with no reason given.
     after = stream.run("2026-11-12T21:00:00Z", max_seconds=1)
 
-    assert (after.counted, after.held) == (["2026-11-08"], None)
+    assert (after.counted, after.held) == (["2026-10-14"], None)
 
     # A later notification shows more spent in the month: the clearance does not
     # cover it, and the run holds again.
@@ -490,7 +531,7 @@ def test_an_override_clears_a_spend_hold_until_the_cost_rises(tmp_path):
     assert again.held == (
         "the budget shows $0.4 spent in 2026-11, above the $0.25 cleared"
     )
-    assert days_after_bootstrap(stream) == ["2026-11-10", "2026-11-08"]
+    assert days_after_bootstrap(stream) == ["2026-11-10", "2026-10-14"]
 
 
 def test_a_spend_holds_into_the_next_billing_month(tmp_path, monkeypatch, capsys):
@@ -623,7 +664,7 @@ def test_a_day_whose_partition_moved_is_reported(tmp_path, monkeypatch, capsys):
     stream = Stream(tmp_path)
     stream.bootstrap(BOOTSTRAP_AT)
     stream.notify(0.0, at="2026-11-12T08:00:00Z")
-    # 11-10 after launch, then 11-08 before it.
+    # 11-10 after launch, then 10-14, the first sample, before it.
     stream.run("2026-11-12T09:00:00Z", max_seconds=2 * 600 - 1)
     # The partition of the launch day has grown since it was counted.
     stream.cloud.partitions["20261109"] = (rows_of(LAUNCH) + 3, "2026-11-12T10:00:00Z")
@@ -820,8 +861,8 @@ def test_each_run_folds_the_days_it_counts(tmp_path):
 
     assert (first.serving, first.serving_reason) == ("updated", None)
     assert folded_days(stream.open(CURRENT, SERVING)) == [
-        "2026-11-07",
-        "2026-11-08",
+        "2026-09-09",
+        "2026-10-14",
         "2026-11-09",
         "2026-11-10",
         "2026-11-11",
@@ -838,8 +879,8 @@ def test_each_run_folds_the_days_it_counts(tmp_path):
         days
         == folded_days(db)
         == [
-            "2026-11-07",
-            "2026-11-08",
+            "2026-09-09",
+            "2026-10-14",
             "2026-11-09",
             "2026-11-10",
             "2026-11-11",
@@ -851,17 +892,25 @@ def test_each_run_folds_the_days_it_counts(tmp_path):
         == state.execute("SELECT day, seq FROM days ORDER BY day").fetchall()
     )
     found = found_on(state, days)
-    downloads = sum(row[2] for row in found)
-    mirrors = sum(row[3] for row in found)
-    assert rows(db, "months") == [(202611, 6, downloads, mirrors)]
+    sums = {
+        month: (sum(r[2] for r in found_in), sum(r[3] for r in found_in))
+        for month in (202609, 202610, 202611)
+        for found_in in [[r for r in by_month(found) if r[1] == month]]
+    }
+    assert rows(db, "months") == [
+        (202609, 1, *sums[202609]),
+        (202610, 1, *sums[202610]),
+        (202611, 4, *sums[202611]),
+    ]
     assert rows(db, "monthly") == by_month(found)
-    # The six days are all within 30 of the newest.
-    assert rows(db, "recent") == found
+    # Every day but September's sample is within 30 of the newest.
+    recent = found_on(state, [day for day in days if day != "2026-09-09"])
+    assert rows(db, "recent") == recent
     assert rows(db, "top_set") == rows(db, "daily") == []
     check(db, state)
     coverage = stream.manifest().coverage
     assert (coverage["window_days"], coverage["top_year"], coverage["top_set"]) == (
-        6,
+        5,
         None,
         0,
     )
@@ -1064,7 +1113,7 @@ def test_a_run_without_a_prior_serving_database_rebuilds_it(tmp_path, monkeypatc
 
     report = stream.run("2026-11-14T09:00:00Z", max_seconds=3 * 600 - 1)
 
-    assert report.counted == ["2026-11-11", "2026-11-12", "2026-11-08"]
+    assert report.counted == ["2026-11-11", "2026-11-12", "2026-10-14"]
     assert (report.serving, report.serving_reason) == (
         "rebuilt",
         f"the prior manifest lists no {SERVING}",
@@ -1128,17 +1177,21 @@ def test_rebuild_from_the_releases_equals_the_runs(tmp_path):
     rebuilt = rebuilt_from_releases(stream, date(2027, 1, 3))
     assert serving_tables(rebuilt) == serving_tables(published)
     # What was compared holds both closes and the daily counts of both years: of the
-    # days of 2026 counted after its first close, by the backfill among them, and of
-    # 2027's first day.
+    # days of 2026 counted after its first close, the samples among them, and of 2027's
+    # first day. The samples of 2025, which has no set, are in the monthly totals alone.
     entries = set(published.execute("SELECT DISTINCT year, entered FROM top_set"))
     assert entries == {(2026, 202611), (2027, 202612)}
     late = {
         day
         for day, counted_at in state.execute("SELECT day, counted_at FROM days")
-        if counted_at >= "2026-12-01" and day < day_number(date(2026, 11, 1))
+        if counted_at >= "2026-12-01"
+        and day_number(date(2026, 1, 1)) <= day < day_number(date(2026, 11, 1))
     }
     daily = {day for (day,) in published.execute("SELECT DISTINCT day FROM daily")}
     assert late and late <= daily
+    assert min(daily) >= day_number(date(2026, 1, 1))
+    months = {month: days for month, days, *_ in rows(published, "months")}
+    assert {months[month] for month in range(202501, 202513)} == {1}
     assert day_number(date(2027, 1, 1)) in daily
     # Every day from launch on is folded, so the window holds 30, up to 2027-01-01.
     (members,) = published.execute(
@@ -1205,7 +1258,7 @@ def test_a_serving_database_that_fails_its_check_stops_the_run_before_it_publish
     # The updated database disagrees with the state, and so does the one rebuilt from
     # the same counts.
     with pytest.raises(
-        ServingMismatch, match="months disagrees with the state's days in 2026-11"
+        ServingMismatch, match="months disagrees with the state's days in 2026-"
     ):
         stream.run("2026-11-12T09:00:00Z")
 
