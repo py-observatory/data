@@ -12,7 +12,7 @@ Months and pins are prereleases, so they never show as Latest.
 
 ## The tables
 
-Ids (`project_id`, `advisory_id`, `requirement_id`, `classifier_id`, `requires_python_id`, `wheel_tag_id`) are made afresh by each build, in name order for projects, in id order for advisories, in text order for requires-python and in tag order for wheel tags, so link rows by name, version, text or tag, and not by id across builds. The download tables use the `project_id` of `project`, found by the name that the downloads stream gives.
+Ids (`project_id`, `advisory_id`, `requirement_id`, `classifier_id`, `requires_python_id`, `wheel_tag_id`, `account_id`, `organization_id`) are made afresh by each build, in name order for projects, accounts and organizations, in id order for advisories, in text order for requires-python and in tag order for wheel tags, so link rows by name, version, text or tag, and not by id across builds. The download tables use the `project_id` of `project`, found by the name that the downloads stream gives.
 
 - `input`: one row for each stream that the build read, with the time of its manifest, its `data_through`, its fingerprint, `complete`, which is 1 when the stream's manifest says that its data is complete, and `carried`, which is 1 when the stream could not be read and its tables are the previous build's. A carried stream keeps the row of the build that read it, `complete` included. The manifest's coverage says `complete` of each stream in the same way.
 - `attribution`: the upstreams of each stream and their licences and terms, as the stream's manifest gives them.
@@ -24,7 +24,9 @@ Ids (`project_id`, `advisory_id`, `requirement_id`, `classifier_id`, `requires_p
 - `change`: for each recorded release, the fields that it changed from the release recorded before it. The first record lists every field that is not empty, with `compared_with` empty, so it is never a change.
 - `requirement_text` and `requirement`: the requirements of each project's `record_version`, with the text of each kept once, the project that each one names, and `optional`, which is 1 when its marker names an extra (`pytest; extra == 'test'`), so that a count of the projects that depend on another can leave out test and documentation extras.
 - `classifier` and `project_classifier`: the trove classifiers of each project's `record_version`, kept once each, with a count of the projects that are neither removed nor quarantined.
-- `licence`: those projects counted by licence expression.
+- `organization` and `project_ownership`: the PyPI organization that each project belongs to. A project has a row once the registry has read its owners, with no organization when it is in none, so a project with no row is one whose owners are not known yet.
+- `account` and `project_account`: the PyPI accounts that have a role on each project, `Owner` or `Maintainer`. A project that an organization owns may have none. Owners are given only for projects that are neither removed nor quarantined, as PyPI shows none for the others. The accounts are PyPI usernames, which PyPI shows on each project's page, and there are no email addresses.
+- `licence`: the projects that are neither removed nor quarantined, counted by licence expression.
 - `growth`: new projects (by first upload) and new releases, by month of upload.
 - `event`: every event of the registry, every incarnation included.
 - `advisory`: every advisory of osv-pypi, with its kind (`malware` or `vulnerability`), its status and its times.

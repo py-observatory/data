@@ -93,6 +93,23 @@ def test_admits_pypi_registry_files_current(gh, tmp_path):
     assert select(out, "SELECT releases, latest_version FROM project") == [(2, "2.0")]
 
 
+def test_admits_pypi_registry_owners_current(gh, tmp_path):
+    rows = project("foo", "1.0")
+    rows["owners_current"] = [
+        {"name": "foo", "organization": "acme", "roles": '{"Owner":["ada"]}'}
+    ]
+    out = built(gh, tmp_path, [rows, project("bar", "1.0")])
+
+    assert select(
+        out,
+        "SELECT p.name, o.name, a.name, l.role FROM project AS p "
+        "LEFT JOIN project_ownership USING (project_id) "
+        "LEFT JOIN organization AS o USING (organization_id) "
+        "LEFT JOIN project_account AS l ON l.project_id = p.project_id "
+        "LEFT JOIN account AS a USING (account_id) ORDER BY p.name",
+    ) == [("bar", None, None, None), ("foo", "acme", "ada", "Owner")]
+
+
 def test_admits_pypi_registry_files(gh, tmp_path):
     rows = project("foo", "1.0")
     rows["files"][0]["upload_time"] = "2026-10-05T12:30:45.123456Z"

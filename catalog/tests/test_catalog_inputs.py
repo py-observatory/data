@@ -21,7 +21,8 @@ REPO = "py-observatory/data"
 
 # What catalog.toml admits of each stream.
 REGISTRY_TABLES = frozenset(
-    {"projects", "versions_seen", "files_current", "files", "release_records", "events"}
+    {"projects", "versions_seen", "files_current", "owners_current"}
+    | {"files", "release_records", "events"}
 )
 OSV_TABLES = frozenset({"advisories"})
 DOWNLOADS_TABLES = frozenset(
@@ -196,7 +197,13 @@ class Stream:
 # The tables of each stream's state and of its delta, as its stores make them.
 REGISTRY = Stream(
     "pypi-registry",
-    state_tables=("meta", "projects", "files_current", "versions_seen"),
+    state_tables=(
+        "meta",
+        "projects",
+        "files_current",
+        "versions_seen",
+        "owners_current",
+    ),
     delta_tables=(
         "files",
         "versions",

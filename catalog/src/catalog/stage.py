@@ -3,7 +3,7 @@
 A stage holds what the builders read of a stream. osv's admitted table is a table of its
 state, so its stage is its state as downloaded. The downloads stream's admitted tables
 are tables of its state and of its serving database, so its stage is both, as
-downloaded. Three of the registry's admitted tables are tables of its state and three
+downloaded. Four of the registry's admitted tables are tables of its state and three
 are tables of its deltas, which are large: their files alone are tens of millions of
 rows. So `stage_registry` reads the parts one at a time, keeps of each only what a build
 needs, and deletes each before it downloads the next, so that the disk never holds the
@@ -334,6 +334,7 @@ READS: dict[str, frozenset[str]] = {
             "projects",
             "versions_seen",
             "files_current",
+            "owners_current",
             "files",
             "release_records",
             "events",

@@ -129,6 +129,7 @@ _REGISTRY = _Stream(
         },
         "files_current": {"incarnation": 1, "yanked": 0},
         "versions_seen": {"incarnation": 1, "record": 0},
+        "owners_current": {"incarnation": 1, "roles": "{}"},
         "files": {"incarnation": 1},
         "versions": {"incarnation": 1},
         "release_records": {"incarnation": 1},
@@ -193,12 +194,12 @@ def publish_registry(
     """Publish pypi-registry as its run on `open_day` leaves it, and return the live
     manifest.
 
-    `state` holds the rows of the state's tables (meta, projects, files_current and
-    versions_seen), and `open_delta` those of the open delta of `open_day`, given as
+    `state` holds the rows of the state's tables (meta, projects, files_current,
+    versions_seen and owners_current), and `open_delta` those of the open delta of `open_day`, given as
     YYYY-MM-DD. `sealed` gives the rows of the sealed delta of each day, by its day, and
     `parts` those of the part of each month that is over, by its month, as YYYY-MM.
-    Each delta holds the delta's tables: files, versions, release_records, events,
-    serials, swept and cursors. A row of a delta that leaves out its `seq` is numbered
+    Each delta holds the delta's tables: files, versions, release_records, owners,
+    events, serials, swept and cursors. A row of a delta that leaves out its `seq` is numbered
     as `_first_seq` says.
 
     The manifest says that the publish was made at the start of `open_day`, and that the
