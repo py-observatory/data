@@ -272,9 +272,12 @@ def pin_assets(manifest: Manifest, tables: frozenset[str], day: date) -> list[As
     `_history_tables`). Nothing of the current release is named, because each run
     replaces it, and a pin that named it would stop being true at the next run.
 
-    Raises InputError when the manifest lists no state, whose tables tell the base copy
-    from a delta part, and when it lists no closed base copy of the month, or more than
-    one.
+    The base copy has the role state, as the state has, and no table that the state
+    lacks. It may lack one that the state has: it is never replaced, so a table that the
+    state gained since the month began is not in it.
+
+    Raises InputError when the manifest lists no state, whose tables tell the tables of
+    the delta, and when it lists no closed base copy of the month, or more than one.
     """
     state = _state(manifest)
     own = set(state.tables)
@@ -284,13 +287,17 @@ def pin_assets(manifest: Manifest, tables: frozenset[str], day: date) -> list[As
     ]
     base = _only(
         manifest,
-        [a for a in created if a.period == month and set(a.tables) == own],
+        [
+            a
+            for a in created
+            if a.period == month and a.role == "state" and set(a.tables) <= own
+        ],
         f"base copy of {month}",
     )
     if base is None:
         raise InputError(
             f"the manifest of {manifest.stream} lists no closed base copy of {month}, "
-            "which is an asset with that period and the tables of the state"
+            "which is an asset with that period, the role state and tables of the state"
         )
     last = day.isoformat()
     sealed = [
