@@ -104,6 +104,24 @@ def release(name: str, version: str) -> dict:
     return document
 
 
+def reply(
+    name: str,
+    version: str,
+    serial: int,
+    *owners: str,
+    maintainers: tuple[str, ...] = (),
+    organization: str | None = None,
+) -> dict:
+    """The JSON API's page of a release, with the owners of its project."""
+    roles = [{"role": "Owner", "user": user} for user in owners]
+    roles += [{"role": "Maintainer", "user": user} for user in maintainers]
+    return {
+        **release(name, version),
+        "last_serial": serial,
+        "ownership": {"organization": organization, "roles": roles},
+    }
+
+
 # For each table of a delta, the values of a row that a test looks at.
 _ROWS = {
     "event": "SELECT seq, name, incarnation, kind, version, filename, detail "
@@ -111,6 +129,7 @@ _ROWS = {
     "file": "SELECT seq, name, incarnation, filename, first_seen_exact FROM files",
     "version": "SELECT seq, name, incarnation, version, record FROM versions",
     "record": "SELECT seq, name, incarnation, version FROM release_records",
+    "owners": "SELECT seq, name, incarnation, organization, roles FROM owners",
     "serial": "SELECT seq, name, serial FROM serials",
     "swept": "SELECT seq, name, incarnation, status FROM swept",
     "cursor": "SELECT seq, serial FROM cursors",

@@ -41,12 +41,14 @@ STATE_COLUMNS = {
     ],
     "files_current": ["name", "incarnation", "filename", "yanked", "yanked_reason"],
     "versions_seen": ["name", "incarnation", "version", "record"],
+    "owners_current": ["name", "incarnation", "organization", "roles"],
 }
 STATE_KEYS = {
     "meta": ["key"],
     "projects": ["name"],
     "files_current": ["name", "incarnation", "filename"],
     "versions_seen": ["name", "incarnation", "version"],
+    "owners_current": ["name", "incarnation"],
 }
 # The columns that the state declares a type for, and the columns that may be null. The
 # columns of a key cannot be null in a table that is WITHOUT ROWID.
@@ -63,12 +65,19 @@ STATE_TYPES = {
     },
     "files_current": {"yanked": "INTEGER"},
     "versions_seen": {"record": "INTEGER"},
+    "owners_current": {
+        "name": "TEXT",
+        "incarnation": "INTEGER",
+        "organization": "TEXT",
+        "roles": "TEXT",
+    },
 }
 STATE_NULLABLE = {
     "meta": set(),
     "projects": set(),
     "files_current": {"yanked_reason"},
     "versions_seen": set(),
+    "owners_current": {"organization"},
 }
 DELTA_COLUMNS = {
     "files": [
@@ -103,6 +112,7 @@ DELTA_COLUMNS = {
     "serials": ["seq", "name", "serial"],
     "swept": ["seq", "name", "incarnation", "status"],
     "cursors": ["seq", "serial", "fetched_at"],
+    "owners": ["seq", "name", "incarnation", "organization", "roles", "observed_at"],
 }
 # The key of each table of a delta. A table that is keyed by what its rows are about is
 # WITHOUT ROWID. The others are keyed by their `seq`, which is their rowid.
@@ -114,6 +124,7 @@ DELTA_KEYS = {
     "serials": ["seq"],
     "swept": ["seq"],
     "cursors": ["seq"],
+    "owners": ["seq"],
 }
 
 type Rows = dict[str, list[tuple]]
@@ -136,7 +147,8 @@ def project(
 
 
 # A state as a run leaves it. `demo` has a file that is yanked, `other` is a second
-# project that a test of one project should leave alone, and `gone` was removed.
+# project that a test of one project should leave alone, and `gone` was removed. The
+# owners of `demo` were never read.
 BASE: Rows = {
     "meta": [("applied_seq", "0"), ("bootstrap_at", FIRST_SEEN), ("cursor", "100")],
     "projects": [project("demo"), project("gone", status="removed"), project("other")],
@@ -150,6 +162,10 @@ BASE: Rows = {
         ("demo", 1, "1.1", 0),
         ("gone", 1, "0.1", 1),
         ("other", 1, "2.0", 1),
+    ],
+    "owners_current": [
+        ("gone", 1, None, '{"Owner":["eve"]}'),
+        ("other", 1, "acme", '{"Owner":["ada"]}'),
     ],
 }
 
@@ -307,6 +323,7 @@ def test_schemas_create_tables(tmp_path):
             "serials": False,
             "swept": False,
             "cursors": False,
+            "owners": False,
         }
         for table, columns in DELTA_COLUMNS.items():
             info = table_info(delta, table)
@@ -355,6 +372,7 @@ def test_seq_is_global_and_increasing(tmp_path):
     delta.record(record_of())
     delta.swept("demo", 1, "active")
     delta.event(Event("demo", 1, "yanked", filename="demo-1.0.tar.gz", detail="x"))
+    delta.owners("demo", 1, None, '{"Owner":["ada"]}')
     conn.commit()
     found = sorted(
         (seq, table)
@@ -372,6 +390,7 @@ def test_seq_is_global_and_increasing(tmp_path):
         (6, "release_records"),
         (7, "swept"),
         (8, "events"),
+        (9, "owners"),
     ]
 
 
@@ -407,6 +426,7 @@ WRITERS: list[tuple[str, Writer]] = [
     ("serials", lambda d: d.serial("demo", 7)),
     ("swept", lambda d: d.swept("demo", 1, "active")),
     ("cursors", lambda d: d.cursor(100, OBSERVED_AT)),
+    ("owners", lambda d: d.owners("demo", 1, None, '{"Owner":["ada"]}')),
 ]
 
 
@@ -541,8 +561,10 @@ def test_apply_delta_semantics(tmp_path):
         delta.swept("demo", 1, "archived")  # 10
         delta.serial("demo", 42)  # 11
         delta.cursor(1000, "2026-11-01T06:00:05Z")  # 12
+        delta.owners("demo", 1, None, '{"Owner":["ada"]}')  # 13
+        delta.owners("demo", 1, "acme", '{"Owner":["ada","bob"]}')  # 14
 
-    assert apply_rows(state, tmp_path, write) == 12
+    assert apply_rows(state, tmp_path, write) == 14
     assert state_rows(state) == {
         # The run stores `applied_seq`, and `apply_delta` leaves it alone.
         "meta": [
@@ -560,6 +582,8 @@ def test_apply_delta_semantics(tmp_path):
             ("demo", 1, "demo-1.0.tar.gz", 1, "broken"),
         ],
         "versions_seen": [("demo", 1, "0.9", 0), ("demo", 1, "1.0", 1)],
+        # The later owners take the place of the earlier ones, the organization too.
+        "owners_current": [("demo", 1, "acme", '{"Owner":["ada","bob"]}')],
     }
 
 
@@ -575,7 +599,7 @@ def test_created_adds_a_project(tmp_path):
         project("gone", status="removed"),
         project("other"),
     ]
-    for table in ("meta", "files_current", "versions_seen"):
+    for table in ("meta", "files_current", "versions_seen", "owners_current"):
         assert rows[table] == BASE[table]
 
 
@@ -1128,6 +1152,14 @@ MISFITS: list[tuple[str, Writer]] = [
     ("swept, no such project", lambda d: d.swept("ghost", 1, "active")),
     ("swept, another incarnation", lambda d: d.swept("demo", 2, "active")),
     ("serial, no such project", lambda d: d.serial("ghost", 3)),
+    (
+        "owners, no such project",
+        lambda d: d.owners("ghost", 1, None, '{"Owner":["ada"]}'),
+    ),
+    (
+        "owners, another incarnation",
+        lambda d: d.owners("other", 2, None, '{"Owner":["ada"]}'),
+    ),
 ]
 
 
@@ -1237,6 +1269,9 @@ def workload() -> list[Writer]:
         lambda d: d.serial("gone", 12),
         lambda d: d.event(Event("fresh", 1, "removed")),
         lambda d: d.cursor(2000, "2026-11-01T06:00:09Z"),
+        lambda d: d.owners("gone", 2, None, '{"Owner":["ada"]}'),  # 25
+        lambda d: d.owners("demo", 1, None, '{"Owner":["bob"]}'),
+        lambda d: d.owners("demo", 1, None, "{}"),
     ]
 
 
@@ -1261,6 +1296,14 @@ AFTER_WORKLOAD: Rows = {
         ("gone", 1, "0.1", 1),
         ("other", 1, "2.0", 1),
         ("other", 1, "2.1", 1),
+    ],
+    # A removed project keeps its owners, and a name that is registered again has its
+    # own beside those of the project before it.
+    "owners_current": [
+        ("demo", 1, None, "{}"),
+        ("gone", 1, None, '{"Owner":["eve"]}'),
+        ("gone", 2, None, '{"Owner":["ada"]}'),
+        ("other", 1, "acme", '{"Owner":["ada"]}'),
     ],
 }
 
@@ -1378,10 +1421,11 @@ def test_state_rows_lists_every_table_sorted(tmp_path):
             ("a", 1, "a-1.tar.gz", 0, None),
         ],
         "versions_seen": [("b", 1, "2", 1), ("a", 1, "10", 0), ("a", 1, "2", 1)],
+        "owners_current": [("b", 1, "acme", "{}"), ("a", 1, "acme", "{}")],
     }
     state = seeded_state(tmp_path, "state.db", rows)
     found = state_rows(state)
-    assert list(found) == ["meta", "projects", "files_current", "versions_seen"]
+    assert list(found) == list(STATE_COLUMNS)
     assert found == {table: sorted(table_rows) for table, table_rows in rows.items()}
     assert all(
         type(row) is tuple for table_rows in found.values() for row in table_rows
@@ -1395,6 +1439,7 @@ def test_state_rows_of_an_empty_state(tmp_path):
         "projects": [],
         "files_current": [],
         "versions_seen": [],
+        "owners_current": [],
     }
 
 
@@ -1442,11 +1487,15 @@ CHANGES = {
         "versions_seen",
         "UPDATE versions_seen SET record = 0 WHERE name = 'demo' AND version = '1.0'",
     ),
+    "an organization": (
+        "owners_current",
+        "UPDATE owners_current SET organization = NULL WHERE name = 'other'",
+    ),
 }
 
 
 # The comparison is tested with `diff_tables`, in the kit. This runs `diff_states` over
-# the tables of the state itself, so that a change in any of its four is named.
+# the tables of the state itself, so that a change in any of its five is named.
 @pytest.mark.parametrize("label", CHANGES)
 def test_diff_states_names_the_table_that_has_a_changed_value(tmp_path, label):
     table, change = CHANGES[label]
@@ -1469,6 +1518,7 @@ def write_day(delta: Delta, tag: str) -> None:
     delta.serial(name, 7)
     delta.swept(name, 1, "active")
     delta.cursor(100, OBSERVED_AT)
+    delta.owners(name, 1, None, '{"Owner":["ada"]}')
 
 
 def test_deltas_that_continue_the_numbering_merge_into_a_month(tmp_path):

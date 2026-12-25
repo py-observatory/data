@@ -44,8 +44,10 @@ projects lack the record of the release that they are at, which holds what a pro
 says of itself: its summary, its licence and its requirements. The records pass reads
 that record, from the JSON API, for each project that may lack it, a time budget at a
 time and at the sweep's pace (`_record_projects`). It comes to the most downloaded
-projects first and then to the others, each in name order. It writes the record alone,
-and applying it marks the version as recorded (see `store.apply_delta`). A reply that
+projects first and then to the others, each in name order. It writes the record, and
+applying it marks the version as recorded (see `store.apply_delta`). The reply gives the
+project's owners too, which it writes with the record, and it comes to a project whose
+owners were never read although it has its record. A reply that
 makes no record is counted as refused and passed over, so one release that the parser
 cannot read does not stop the pass. Like the sweep, it reads no root and keeps the prior
 manifest's `data_through`, `cursor` and backlog. Its coverage says where it stopped
@@ -150,12 +152,11 @@ from pypi_registry.process import (
     record_current,
 )
 from pypi_registry.store import (
-    DELTA_SCHEMA,
-    STATE_SCHEMA,
     Delta,
     apply_delta,
     diff_states,
-    open_db,
+    open_delta,
+    open_state,
 )
 
 # More `removed` events than this in one run hold the publish for a person to look at.
@@ -245,9 +246,10 @@ class RecordsReport:
     `processed` counts the projects that it came to before its deadline. Of those,
     `recorded` got the record of their current release, `missing` are those whose
     record PyPI does not have (404 or 410), and `refused` those whose reply made no
-    record that could be kept, for which nothing was written. The rest had nothing to
+    record that could be kept, for which nothing was written. The rest had no record to
     ask for. `left` counts the projects that it did not come to and that may still
-    lack a record, and is 0 when it came to the end of the list.
+    lack a record or their owners, and is 0 when it came to the end of the list.
+    `owners` counts the projects whose owners it wrote, with a record or alone.
     """
 
     processed: int
@@ -255,6 +257,7 @@ class RecordsReport:
     missing: int
     refused: int
     left: int
+    owners: int = 0
 
 
 @dataclass(frozen=True)
@@ -263,13 +266,13 @@ class RunReport:
 
     The counts of projects and versions are those of `ProcessReport`, and a bootstrap,
     which processes no project, has none. A sweep counts only `versions_fetched`,
-    `swept` and `remaining`: it does not sort projects into new, changed, vanished and
-    returned, and its `remaining` is the number of projects that are still unswept. That
-    is not the `remaining` of the manifest's coverage, which is always what the last
-    daily run left to the next one. `requests` counts the requests to PyPI, the retries
-    among them. `gate_failures` lists the failures that a person overrode, and is empty
-    when no gate failed. `status` is what the status pass did, and is None for a
-    bootstrap and a sweep, which make none.
+    `swept`, `owners` and `remaining`: it does not sort projects into new, changed,
+    vanished and returned, and its `remaining` is the number of projects that are still
+    unswept. That is not the `remaining` of the manifest's coverage, which is always
+    what the last daily run left to the next one. `requests` counts the requests to
+    PyPI, the retries among them. `gate_failures` lists the failures that a person
+    overrode, and is empty when no gate failed. `status` is what the status pass did,
+    and is None for a bootstrap and a sweep, which make none.
     """
 
     new: int
@@ -282,6 +285,7 @@ class RunReport:
     remaining: int
     gate_failures: list[GateFailure]
     status: StatusReport | None = None
+    owners: int = 0
 
 
 def _stream_toml() -> dict:
@@ -314,10 +318,13 @@ def replay(base: Path, deltas: list[Path]) -> None:
     This rebuilds a day's state from the copy of the state as its month began and the
     month's deltas up to that day, in day order. A run checks each month that it
     ends this way. Raises as `store.apply_delta` does for a row that does not fit.
+
+    A database from before the registry kept owners gets its table of them (see
+    `store.open_state`), so afterwards the databases all have one schema.
     """
-    with closing(open_db(base, STATE_SCHEMA)) as state:
+    with closing(open_state(base)) as state:
         for path in deltas:
-            with closing(open_db(path, DELTA_SCHEMA)) as delta:
+            with closing(open_delta(path)) as delta:
                 _apply(state, delta)
 
 
@@ -369,15 +376,15 @@ def _resume(prior: Manifest, workdir: Path) -> _Resume:
     starts here, the sweep as well as the daily run.
 
     Raises PriorStateError unless `prior` lists the state and the open delta (see
-    `_carried`). Both databases are opened without making them (`open_db` raises
-    FileNotFoundError or ValueError for one that is missing or not of its schema), so a
-    state that is not there is an error and never an empty one. Raises ValueError when
-    the state lacks its cursor or its applied_seq.
+    `_carried`). Both databases are opened without making them (`open_state` and
+    `open_delta` raise FileNotFoundError or ValueError for one that is missing or not of
+    its schema), so a state that is not there is an error and never an empty one. Raises
+    ValueError when the state lacks its cursor or its applied_seq.
     """
     carried = _carried(prior)
     with (
-        closing(open_db(workdir / STATE_DB, STATE_SCHEMA)) as state,
-        closing(open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA)),
+        closing(open_state(workdir / STATE_DB)) as state,
+        closing(open_delta(workdir / OPEN_DELTA_DB)),
     ):
         cursor = int(_meta(state, "cursor"))
         applied = int(_meta(state, "applied_seq"))
@@ -558,7 +565,7 @@ def _close_month(
     last_db, sealed = last
     deltas = [*day_dbs, last_db]
     replay(base_db, deltas)
-    with closing(open_db(base_db, STATE_SCHEMA)) as rebuilt:
+    with closing(open_state(base_db)) as rebuilt:
         differ = diff_states(rebuilt, workdir / STATE_DB)
     if differ:
         detail = (
@@ -621,7 +628,7 @@ def _roll_over(
             added += _close_month(
                 gh, workdir, prior, plan.close_month, (expanded, sealed)
             )
-        open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA, create=True).close()
+        open_delta(workdir / OPEN_DELTA_DB, create=True).close()
     if plan.new_base is not None:
         added.append(_base_copy(workdir, state, plan.new_base))
     _add_create_once(gh, added)
@@ -648,11 +655,14 @@ def _progress(prior: Manifest | None) -> dict:
     """Where the records pass and the status pass stand, as the coverage of the prior
     manifest gives it, for a run that carries it on. A records key that the coverage
     lacks, as a manifest from before any records run does, is null: nothing is known of
-    what is left. The status pass's slice is the first when the coverage gives none
-    (see `_status_slice`)."""
+    what is left. So is each when the coverage does not count the `owners`: the pass
+    that left the place read no owners, so it says nothing of the projects before it,
+    and the pass starts again. The status pass's slice is the first when the coverage
+    gives none (see `_status_slice`)."""
     coverage = prior.coverage if prior else {}
+    records = coverage if "owners" in coverage else {}
     return {
-        **{key: coverage.get(key) for key in _RECORDS_PROGRESS},
+        **{key: records.get(key) for key in _RECORDS_PROGRESS},
         "status_slice": _status_slice(coverage),
     }
 
@@ -660,7 +670,8 @@ def _progress(prior: Manifest | None) -> dict:
 def _coverage(state: sqlite3.Connection, remaining: int, progress: dict) -> dict:
     """What the state covers. `projects` counts the projects that are neither removed
     nor quarantined, which are the ones that the sweep reads, and `swept` and
-    `unswept` split them by whether their page has been read in full. `remaining`
+    `unswept` split them by whether their page has been read in full. `owners` counts
+    those of them whose owners are in the state. `remaining`
     counts the projects that the last daily run left to the next one, which a sweep
     carries on, and `bootstrap_at` is when the state was first built. `progress` is
     where the records pass and the status pass stand: the records pass's place and what
@@ -671,10 +682,16 @@ def _coverage(state: sqlite3.Connection, remaining: int, progress: dict) -> dict
         f"SELECT count(*), coalesce(sum(swept), 0) FROM projects WHERE {_ACTIVE}",
         INACTIVE,
     ).fetchone()
+    (owners,) = state.execute(
+        "SELECT count(*) FROM projects JOIN owners_current USING (name, incarnation) "
+        f"WHERE {_ACTIVE}",
+        INACTIVE,
+    ).fetchone()
     return {
         "projects": projects,
         "swept": swept,
         "unswept": projects - swept,
+        "owners": owners,
         "remaining": remaining,
         "bootstrap_at": _meta(state, "bootstrap_at"),
         **progress,
@@ -858,6 +875,7 @@ def _report(
         remaining=processed.remaining,
         gate_failures=failures,
         status=status,
+        owners=processed.owners,
     )
 
 
@@ -874,7 +892,7 @@ def _bootstrap(
     `requests` is the count of requests to PyPI when the run began.
     """
     root = get_root(http)
-    with closing(open_db(workdir / STATE_DB, STATE_SCHEMA, create=True)) as state:
+    with closing(open_state(workdir / STATE_DB, create=True)) as state:
         state.executemany(
             "INSERT INTO projects (name, incarnation, last_serial, status, swept, "
             "first_seen, first_seen_exact) VALUES (?, 1, ?, 'active', 0, ?, 0)",
@@ -888,7 +906,7 @@ def _bootstrap(
         state.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta)
         state.commit()
         coverage = _coverage(state, remaining=0, progress=_progress(None))
-    open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA, create=True).close()
+    open_delta(workdir / OPEN_DELTA_DB, create=True).close()
     files, current = _prepare_current(workdir, today)
     # The first run starts today's month with a base copy, as plan_rollover says.
     base = _base_copy(workdir, current[0], (today.year, today.month))
@@ -1121,8 +1139,8 @@ def run_once(
         )
     added = _roll_over(gh, workdir, prior, resume.carried, today)
     with (
-        closing(open_db(workdir / STATE_DB, STATE_SCHEMA)) as state,
-        closing(open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA)) as conn,
+        closing(open_state(workdir / STATE_DB)) as state,
+        closing(open_delta(workdir / OPEN_DELTA_DB)) as conn,
     ):
         # A new day's delta is numbered on from what the state has applied, and
         # today's goes on after its own last row.
@@ -1230,6 +1248,7 @@ def _sweep_projects(
         swept=ctx.swept,
         remaining=len(unswept) - ctx.swept,
         files_removed=0,
+        owners=ctx.owners,
     )
 
 
@@ -1282,8 +1301,8 @@ def sweep(
     backlog = _backlog(prior)
     added = _roll_over(gh, workdir, prior, resume.carried, today)
     with (
-        closing(open_db(workdir / STATE_DB, STATE_SCHEMA)) as state,
-        closing(open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA)) as conn,
+        closing(open_state(workdir / STATE_DB)) as state,
+        closing(open_delta(workdir / OPEN_DELTA_DB)) as conn,
     ):
         delta = Delta(conn, moment, first_seq=resume.applied + 1)
         processed = _sweep_projects(state, delta, http, deadline=deadline, clock=clock)
@@ -1313,17 +1332,24 @@ def sweep(
 
 # The projects that the records pass comes to, by name: those that are neither
 # removed nor quarantined, whose page a run has read in full, and that hold a version of
-# their incarnation without a record. Only the names after the pass's place are taken,
-# and every name when it has none. The marks are filled with INACTIVE, then the place
-# twice.
-_LACKING_RECORDS = f"""
+# their incarnation without a record, or whose owners were never read. Only the names
+# after the pass's place are taken, and every name when it has none. The marks are
+# filled with INACTIVE, then the place twice.
+_LACKING = f"""
 SELECT name, incarnation FROM projects
 WHERE swept = 1 AND {_ACTIVE} AND (? IS NULL OR name > ?)
-AND EXISTS (
-    SELECT 1 FROM versions_seen
-    WHERE versions_seen.name = projects.name
-    AND versions_seen.incarnation = projects.incarnation
-    AND versions_seen.record = 0
+AND (
+    EXISTS (
+        SELECT 1 FROM versions_seen
+        WHERE versions_seen.name = projects.name
+        AND versions_seen.incarnation = projects.incarnation
+        AND versions_seen.record = 0
+    )
+    OR NOT EXISTS (
+        SELECT 1 FROM owners_current
+        WHERE owners_current.name = projects.name
+        AND owners_current.incarnation = projects.incarnation
+    )
 )
 ORDER BY name
 """
@@ -1339,8 +1365,8 @@ def _record_projects(
     deadline: float,
     clock: Callable[[], float],
 ) -> tuple[RecordsReport, str | None]:
-    """Come to each project that may lack the record of its current release, until
-    `clock()` reaches `deadline`, and write the record when it does lack it (see
+    """Come to each project that may lack the record of its current release or its
+    owners, until `clock()` reaches `deadline`, and write what it does lack (see
     `process.record_current`). It takes the projects after `after`, those that `first`
     names and then the others, each in name order. Returns the report, and the pass's
     place: the last of the others that it came to, or None when it came to none. A
@@ -1355,7 +1381,7 @@ def _record_projects(
     is read and never written, and the delta is not committed.
     """
     ctx = Context(state, delta, http, bootstrap_at(state))
-    lacking = state.execute(_LACKING_RECORDS, (*INACTIVE, after, after)).fetchall()
+    lacking = state.execute(_LACKING, (*INACTIVE, after, after)).fetchall()
     # The sort is stable, so each part stays in name order.
     lacking.sort(key=lambda project: project[0] not in first)
     outcomes: Counter[str] = Counter()
@@ -1373,6 +1399,7 @@ def _record_projects(
         missing=outcomes["missing"],
         refused=outcomes["refused"],
         left=len(lacking) - processed,
+        owners=ctx.owners,
     )
     return report, last
 
@@ -1408,13 +1435,13 @@ def records(
     It goes on from the last publish as the sweep does, and reads no root. The stream
     must have published already, and its manifest must list the state and the open
     delta (PriorStateError). It rolls over (see `_roll_over`), comes to each project
-    that may lack the record of its current release until `max_seconds` from its start
-    on `clock` have passed (see `_record_projects`), and applies the delta. A pass comes
-    to the most downloaded projects first (see `_records_first`) and then to the others
-    in name order, and a run goes on after the place where the last records run stopped
-    among those. It then publishes as
-    the sweep does, and its manifest keeps the `data_through`, the `cursor` and the
-    backlog of the prior one, because no root was read, and the status pass's slice.
+    that may lack the record of its current release or its owners until `max_seconds`
+    from its start on `clock` have passed (see `_record_projects`), and applies the
+    delta. A pass comes to the most downloaded projects first (see `_records_first`) and
+    then to the others in name order, and a run goes on after the place where the last
+    records run stopped among those. It then publishes as the sweep does, and its
+    manifest keeps the `data_through`, the `cursor` and the backlog of the prior one,
+    because no root was read, and the status pass's slice.
 
     Its coverage gives the pass's place, `records_after`: the last project that it came
     to in name order, or null when it came to the end of the list, so that the next
@@ -1451,8 +1478,8 @@ def records(
     first = _records_first(gh, workdir) if after is None else set()
     added = _roll_over(gh, workdir, prior, resume.carried, today)
     with (
-        closing(open_db(workdir / STATE_DB, STATE_SCHEMA)) as state,
-        closing(open_db(workdir / OPEN_DELTA_DB, DELTA_SCHEMA)) as conn,
+        closing(open_state(workdir / STATE_DB)) as state,
+        closing(open_delta(workdir / OPEN_DELTA_DB)) as conn,
     ):
         delta = Delta(conn, moment, first_seq=resume.applied + 1)
         report, last = _record_projects(

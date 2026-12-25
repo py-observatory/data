@@ -15,7 +15,7 @@ delta is opened with a first `seq` that is one above the highest that the state 
 applied, so the deltas of a month never repeat a `seq` and can be merged into one
 database by key.
 
-The state has four tables:
+The state has five tables:
 
 - `meta` holds the `cursor` (the serial of the root that was last read), `bootstrap_at`
   (when the state was first built) and `applied_seq` (the highest `seq` that was
@@ -28,11 +28,21 @@ The state has four tables:
 - `versions_seen` holds the versions that have been seen, and whether each has a release
   record. A record can come after its version, in a row of its own, and applying it
   marks the version.
+- `owners_current` holds who controls each project whose owners have been read, by
+  incarnation: the organization that it is in, and the accounts of each role, as JSON. A
+  project that was removed keeps the owners that it had.
 
-A delta has one table for each kind of row. `events`, `serials`, `swept` and
-`cursors` are keyed by `seq`. `files`, `versions` and `release_records` are keyed by
+A delta has one table for each kind of row. `events`, `serials`, `swept`, `cursors` and
+`owners` are keyed by `seq`. `files`, `versions` and `release_records` are keyed by
 what they are about, so a delta holds a file or a release once, and each also has a
-`seq`.
+`seq`. An `owners` row is written when the owners that are read differ from the ones
+that the state holds, or it holds none, so the first row of a project is the first
+reading of it and not a change.
+
+The registry began to keep owners in December 2026, so the databases that it published
+before that lack `owners` and `owners_current`, and those of a closed month always will.
+`open_state` and `open_delta` add the table to such a database when they open it, which
+is always a copy that a run or a reader has downloaded.
 """
 
 import heapq
@@ -48,7 +58,7 @@ from pypi_registry.diff import Event
 from pypi_registry.records import RECORD_COLUMNS
 from pypi_registry.simple import FileInfo
 
-STATE_SCHEMA = """
+_FIRST_STATE_SCHEMA = """
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -81,9 +91,19 @@ CREATE TABLE versions_seen (
     PRIMARY KEY (name, incarnation, version)
 ) WITHOUT ROWID;
 """
+_OWNERS_CURRENT = """
+CREATE TABLE owners_current (
+    name TEXT,
+    incarnation INTEGER,
+    organization TEXT,
+    roles TEXT NOT NULL,
+    PRIMARY KEY (name, incarnation)
+) WITHOUT ROWID;
+"""
+STATE_SCHEMA = _FIRST_STATE_SCHEMA + _OWNERS_CURRENT
 
 # The table of release records is made from RECORD_COLUMNS, as the records are.
-DELTA_SCHEMA = f"""
+_FIRST_DELTA_SCHEMA = f"""
 CREATE TABLE files (
     seq INTEGER NOT NULL,
     name,
@@ -148,8 +168,25 @@ CREATE TABLE cursors (
     fetched_at
 );
 """
+_OWNERS = """
+CREATE TABLE owners (
+    seq INTEGER PRIMARY KEY,
+    name,
+    incarnation,
+    organization,
+    roles,
+    observed_at
+);
+"""
+DELTA_SCHEMA = _FIRST_DELTA_SCHEMA + _OWNERS
 
-_STATE_TABLES = ("meta", "projects", "files_current", "versions_seen")
+_STATE_TABLES = (
+    "meta",
+    "projects",
+    "files_current",
+    "versions_seen",
+    "owners_current",
+)
 _DELTA_TABLES = (
     "files",
     "versions",
@@ -158,7 +195,44 @@ _DELTA_TABLES = (
     "serials",
     "swept",
     "cursors",
+    "owners",
 )
+
+
+def _open(
+    path: Path, first: str, table: str, added: str, *, create: bool
+) -> sqlite3.Connection:
+    """Open the database at `path` as `open_db` does, with the schema `first` and the
+    table `table` that `added` makes. A database that is there and lacks that table gets
+    it, empty, and one that lacks a table of `first` is refused."""
+    if create:
+        return open_db(path, first + added, create=True)
+    conn = open_db(path, first)
+    try:
+        held = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        if held is None:
+            conn.executescript(added)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def open_state(path: Path, *, create: bool = False) -> sqlite3.Connection:
+    """Open the state database at `path`, or make it (see `open_db`). A state from
+    before the registry kept owners gets its table of them, with no row."""
+    return _open(
+        path, _FIRST_STATE_SCHEMA, "owners_current", _OWNERS_CURRENT, create=create
+    )
+
+
+def open_delta(path: Path, *, create: bool = False) -> sqlite3.Connection:
+    """Open the delta database at `path`, or make it (see `open_db`): a day's delta or a
+    month's part. One from before the registry kept owners gets its table of them, with
+    no row."""
+    return _open(path, _FIRST_DELTA_SCHEMA, "owners", _OWNERS, create=create)
 
 
 def _insert(table: str, *columns: str) -> str:
@@ -201,6 +275,9 @@ _INSERT_RECORD = _insert("release_records", "seq", *RECORD_COLUMNS)
 _INSERT_SERIAL = _insert("serials", "seq", "name", "serial")
 _INSERT_SWEPT = _insert("swept", "seq", "name", "incarnation", "status")
 _INSERT_CURSOR = _insert("cursors", "seq", "serial", "fetched_at")
+_INSERT_OWNERS = _insert(
+    "owners", "seq", "name", "incarnation", "organization", "roles", "observed_at"
+)
 
 
 def _highest_seq(conn: sqlite3.Connection) -> int | None:
@@ -326,6 +403,16 @@ class Delta:
     def cursor(self, serial: int, fetched_at: str) -> None:
         """Record the serial of the root that this run read, and when it was fetched."""
         self._write(_INSERT_CURSOR, (serial, fetched_at))
+
+    def owners(
+        self, name: str, incarnation: int, organization: str | None, roles: str
+    ) -> None:
+        """Record who controls a project, read at the time of the delta: the
+        organization that it is in, and the accounts of each role as JSON."""
+        self._write(
+            _INSERT_OWNERS,
+            (name, incarnation, organization, roles, self._observed_at),
+        )
 
 
 def _project(name: str, incarnation: int) -> str:
@@ -472,6 +559,18 @@ def _apply_release_record(state: sqlite3.Connection, row: tuple) -> None:
     _expect_one(cursor, f"version {version!r} of {_project(name, incarnation)}")
 
 
+def _apply_owners(state: sqlite3.Connection, row: tuple) -> None:
+    _, name, incarnation, organization, roles = row
+    cursor = state.execute(
+        "INSERT INTO owners_current (name, incarnation, organization, roles) "
+        "SELECT name, incarnation, ?, ? FROM projects "
+        "WHERE name = ? AND incarnation = ? ON CONFLICT (name, incarnation) DO UPDATE "
+        "SET organization = excluded.organization, roles = excluded.roles",
+        (organization, roles, name, incarnation),
+    )
+    _expect_one(cursor, _project(name, incarnation))
+
+
 # For each table of a delta, the columns that `apply_delta` reads, `seq` first, and the
 # function that applies a row of them. A release record is read for its key alone.
 _APPLY: dict[str, tuple[str, Callable[[sqlite3.Connection, tuple], None]]] = {
@@ -485,6 +584,7 @@ _APPLY: dict[str, tuple[str, Callable[[sqlite3.Connection, tuple], None]]] = {
     "serials": ("seq, name, serial", _apply_serial),
     "swept": ("seq, name, incarnation, status", _apply_swept),
     "cursors": ("seq, serial", _apply_cursor),
+    "owners": ("seq, name, incarnation, organization, roles", _apply_owners),
 }
 
 
@@ -567,6 +667,8 @@ def apply_delta(
       refused.
     - A `release_records` row sets the version's `record` to 1. The version must be
       in `versions_seen` already, from this delta or an earlier one.
+    - An `owners` row sets the owners of the project at that incarnation, in place of
+      the ones that the state held.
 
     The changes are made in one transaction, which is committed before the function
     returns, or none is made: an error undoes what the call did to the state. Raises
@@ -601,7 +703,7 @@ def apply_delta(
 
 
 def state_rows(state: sqlite3.Connection) -> dict[str, list[tuple]]:
-    """Every row of the four tables of the state, each table's rows sorted.
+    """Every row of the five tables of the state, each table's rows sorted.
 
     The tables are in the order of the schema. The rows are all held in memory, so this
     is for tests and for small states. `diff_states` compares large ones.

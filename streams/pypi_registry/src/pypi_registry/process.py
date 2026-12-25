@@ -6,11 +6,14 @@ processes each project that the comparison names. `process_projects` is that ste
 reads the state, fetches pages and release records, and writes what it learns to the
 open delta as numbered rows. It never writes the state: the run applies the delta
 afterwards, with `store.apply_delta`, as a replay of the month's deltas does.
+The owners of a project come in the reply that gives a release's record, and
+`process_changed` asks for them when a project changed with no new release.
 `process_new`, `process_changed` and `process_unswept` are the steps for one project,
 and are public so that the sweep can share them. `record_current` is the step of the
 records pass, which reads the record of a project's current release when the state
-holds that version without one. `process_status` is the step of the status pass, which
-records a change of a project's status, and `process_changed` takes it too.
+holds that version without one, and the project's owners when it holds none.
+`process_status` is the step of the status pass, which records a change of a project's
+status, and `process_changed` takes it too.
 
 Every row of a delta is replayed into the state and published in a monthly part that is
 never replaced, so a row written in error is there for good. Each rule below keeps one
@@ -31,6 +34,9 @@ such row out:
   delta holds each once, and a month's deltas are merged by key, which refuses a key
   that comes twice. So the records pass writes a record alone, for a version that the
   state holds without one, and never the version again.
+- Owners from a reply below the serial that the project is at are from an old copy of
+  the page, and are not used. Owners that the state holds already are not written again,
+  so each row after a project's first is a change.
 - A page that is read in full ends with a swept row, so the sweep does not read it
   again and write its files a second time.
 
@@ -51,7 +57,7 @@ from datetime import UTC, datetime
 from obskit.http import Http, HttpResponse, UpstreamError
 from pypi_registry.diff import Event, classify_probe, diff_files, diff_root
 from pypi_registry.names import canonical_name, latest_version, version_from_filename
-from pypi_registry.records import release_record
+from pypi_registry.records import Owners, project_owners, release_record
 from pypi_registry.simple import (
     ACCEPT,
     ROOT_URL,
@@ -59,6 +65,7 @@ from pypi_registry.simple import (
     Root,
     parse_project_page,
     parse_root,
+    project_json_url,
     project_url,
     version_url,
 )
@@ -84,9 +91,10 @@ class ProcessReport:
     so the five add up to the projects that the root gave work for.
 
     `versions_fetched` counts the release records asked for, a 404 included. `swept`
-    counts the swept rows written. `files_removed` is the shrink of `files_current`
-    that the publish gates allow: the `file_removed` events, and the files that the
-    `removed` events delete when the delta is applied.
+    counts the swept rows written, and `owners` the projects whose owners were written.
+    `files_removed` is the shrink of `files_current` that the publish gates allow: the
+    `file_removed` events, and the files that the `removed` events delete when the delta
+    is applied.
     """
 
     new: int
@@ -97,6 +105,7 @@ class ProcessReport:
     swept: int
     remaining: int
     files_removed: int
+    owners: int
 
 
 @dataclass
@@ -112,6 +121,7 @@ class Context:
     versions_fetched: int = 0
     swept: int = 0
     files_removed: int = 0
+    owners: int = 0
 
 
 @dataclass(frozen=True)
@@ -238,11 +248,21 @@ def _json_object(body: bytes, what: str) -> dict:
     return document
 
 
+def _refuse_another_project(url: str, name: str, name_raw: str) -> None:
+    """Raise ValueError unless `name_raw`, the project that the reply of `url` is about,
+    is `name`."""
+    if canonical_name(name_raw) != name:
+        raise ValueError(
+            f"{url} is a release of {name_raw[:_SHOWN]!r}, not of {name!r}"
+        )
+
+
 def _fetch_record(
     ctx: Context, name: str, incarnation: int, version: str
-) -> dict | None:
-    """The release record of a version, or None when the JSON API has no page for it
-    (404 or 410).
+) -> tuple[dict, Owners | None] | None:
+    """The release record of a version and the owners of its project, which are None
+    when the reply does not give them, or None when the JSON API has no page for the
+    version (404 or 410).
 
     The record is asked for by the canonical version, which PyPI resolves to the
     release. A reply about another project or another version is refused: the record
@@ -262,26 +282,71 @@ def _fetch_record(
         document.get("urls"),
         observed_at=ctx.delta.observed_at,
     )
-    if canonical_name(row["name_raw"]) != name:
-        raise ValueError(
-            f"{url} is a release of {row['name_raw'][:_SHOWN]!r}, not of {name!r}"
-        )
+    _refuse_another_project(url, name, row["name_raw"])
     if row["version"] != version:
         raise ValueError(
             f"{url} is the release {row['version_raw'][:_SHOWN]!r}, not {version!r}"
         )
-    return row
+    return row, project_owners(document)
 
 
-def _record_version(ctx: Context, name: str, incarnation: int, version: str) -> None:
+def _fetch_owners(ctx: Context, name: str, version: str | None) -> Owners | None:
+    """The owners of a project, or None when the JSON API has no page for it (404 or
+    410) or does not give them.
+
+    They are read from the page of its release `version`, or from the project's own
+    page, which is much larger, when that is None. Raises ValueError for a reply about
+    another project, and for owners of the wrong shape.
+    """
+    url = project_json_url(name) if version is None else version_url(name, version)
+    response = _get(ctx.http, url)
+    if response.status in _GONE:
+        return None
+    document = _json_object(response.body, f"the JSON of {name}")
+    info = document.get("info")
+    name_raw = info.get("name") if isinstance(info, dict) else None
+    if not isinstance(name_raw, str):
+        raise ValueError(f"{url} does not name its project")
+    _refuse_another_project(url, name, name_raw)
+    return project_owners(document)
+
+
+def _write_owners(
+    ctx: Context, name: str, incarnation: int, owners: Owners | None, *, floor: int
+) -> bool:
+    """Write the owners of a project when they differ from the ones that the state
+    holds, or it holds none, and say whether that was done. Nothing is written when
+    `owners` is None, or from a reply below `floor`, the serial that the project is
+    at."""
+    if owners is None or owners.serial < floor:
+        return False
+    held = ctx.state.execute(
+        "SELECT organization, roles FROM owners_current "
+        "WHERE name = ? AND incarnation = ?",
+        (name, incarnation),
+    ).fetchone()
+    if held == (owners.organization, owners.roles):
+        return False
+    ctx.delta.owners(name, incarnation, owners.organization, owners.roles)
+    ctx.owners += 1
+    return True
+
+
+def _record_version(
+    ctx: Context, name: str, incarnation: int, version: str
+) -> Owners | None:
     """Write a version that the state has not seen, with its release record (see
     `_fetch_record`): with record=True and the record, or with record=False when the
     API has no page for it. The version comes first, because applying a record marks
-    a version that the state must hold."""
-    row = _fetch_record(ctx, name, incarnation, version)
-    ctx.delta.version(name, incarnation, version, record=row is not None)
-    if row is not None:
-        ctx.delta.record(row)
+    a version that the state must hold. Returns the owners that the reply gives, for the
+    caller to write once for the project."""
+    fetched = _fetch_record(ctx, name, incarnation, version)
+    ctx.delta.version(name, incarnation, version, record=fetched is not None)
+    if fetched is None:
+        return None
+    row, owners = fetched
+    ctx.delta.record(row)
+    return owners
 
 
 def current_version(
@@ -302,17 +367,23 @@ def current_version(
 
 def record_current(ctx: Context, name: str, incarnation: int) -> str:
     """Write the release record of a project's current release (see
-    `current_version`) when the state holds that version without one, and say what
-    came of it.
+    `current_version`) when the state holds that version without one, with the project's
+    owners from the same reply, and say what came of it. When there is no record to ask
+    for, ask for the owners alone if the state holds none.
 
-    "recorded": the record was written, and nothing else. The state holds the version
-    already, so writing it again would repeat a key of the month's deltas, and applying
-    the record marks the version as recorded. "missing": the JSON API has no page for
-    the release (404 or 410), and nothing was written. "refused": the reply makes no
-    record that can be kept (`_fetch_record` raised ValueError), and nothing was
-    written. "had": nothing was asked for, because the version has a record, or the
-    project has no current release, or the state has not seen the version, whose record
-    could not be applied.
+    "recorded": the record was written, with the owners when the reply gives them. The
+    state holds the version already, so writing it again would repeat a key of the
+    month's deltas, and applying the record marks the version as recorded. "owners":
+    the owners alone were written. "missing": the JSON API has no page for the release
+    (404 or 410), or gives no owners when they alone were asked for, and nothing was
+    written. "refused": the reply makes no record or no owners that can be kept (reading
+    it raised ValueError), and nothing was written. "had": there was nothing to ask for,
+    or the owners came from an old copy of the page.
+
+    A record is not asked for when the version has one, when the project has no current
+    release, and when the state has not seen the version, whose record could not be
+    applied. The owners are not asked for when the project has no file, because PyPI has
+    no page for a project with no release.
 
     This is the records pass's step, and only that pass goes on past a reply that it
     refuses: it reads the releases from before the bootstrap, close to a million of
@@ -320,23 +391,51 @@ def record_current(ctx: Context, name: str, incarnation: int) -> str:
     in every run. A failed request still raises UpstreamError, as it may pass.
     """
     version = current_version(ctx.state, name, incarnation)
-    if version is None:
-        return "had"
+    floor = _stored(ctx.state, name).last_serial
     seen = ctx.state.execute(
         "SELECT record FROM versions_seen "
         "WHERE name = ? AND incarnation = ? AND version = ?",
         (name, incarnation, version),
     ).fetchone()
-    if seen is None or seen[0]:
-        return "had"
+    if version is None or seen is None or seen[0]:
+        return _owners_alone(ctx, name, incarnation, version, floor=floor)
     try:
-        row = _fetch_record(ctx, name, incarnation, version)
+        fetched = _fetch_record(ctx, name, incarnation, version)
     except ValueError:
         return "refused"
-    if row is None:
+    if fetched is None:
         return "missing"
+    row, owners = fetched
     ctx.delta.record(row)
+    _write_owners(ctx, name, incarnation, owners, floor=floor)
     return "recorded"
+
+
+def _owners_alone(
+    ctx: Context, name: str, incarnation: int, version: str | None, *, floor: int
+) -> str:
+    """The part of `record_current` for a project whose record is not asked for, whose
+    current release is `version`: ask for its owners when the state holds none and the
+    project has a file."""
+    held, files = ctx.state.execute(
+        "SELECT EXISTS (SELECT 1 FROM owners_current WHERE name = ?1 "
+        "AND incarnation = ?2), EXISTS (SELECT 1 FROM files_current WHERE name = ?1 "
+        "AND incarnation = ?2)",
+        (name, incarnation),
+    ).fetchone()
+    if held or not files:
+        return "had"
+    try:
+        owners = _fetch_owners(ctx, name, version)
+    except ValueError:
+        return "refused"
+    if owners is None:
+        return "missing"
+    return (
+        "owners"
+        if _write_owners(ctx, name, incarnation, owners, floor=floor)
+        else "had"
+    )
 
 
 def _unseen(versions: list[str], seen: set[str]) -> list[str]:
@@ -363,7 +462,9 @@ def process_unswept(
     and none of its files is exact. A version that the state has not seen gets its
     record when a file of it was uploaded after the bootstrap, and record=False
     otherwise, as the history fill holds the releases from before. That does not depend
-    on `exact`. The swept row carries the page's status, and no event is written.
+    on `exact`. The owners are written when one of those replies gives them, and are not
+    asked for otherwise: the records pass comes to every project that has none. The
+    swept row carries the page's status, and no event is written.
 
     Raises ValueError for a quarantined page, before anything is written. Such a page
     lists no files, so the caller records the quarantine instead.
@@ -383,11 +484,13 @@ def process_unswept(
             recent.add(info.version)
         if filename not in held:
             ctx.delta.file(name, incarnation, info, exact=after and exact)
+    owners = None
     for version in _unseen(page.versions, _seen_versions(ctx.state, name, incarnation)):
         if version in recent:
-            _record_version(ctx, name, incarnation, version)
+            owners = _record_version(ctx, name, incarnation, version) or owners
         else:
             ctx.delta.version(name, incarnation, version, record=False)
+    _write_owners(ctx, name, incarnation, owners, floor=page.serial)
     ctx.delta.swept(name, incarnation, page.status)
     ctx.swept += 1
 
@@ -421,6 +524,10 @@ def process_changed(
     is a `yanked` or `unyanked` event. Each version that the state has not seen gets
     its record.
 
+    The owners come with the last of those records. A project that has files and changed
+    with no new release, as one does when an account joins or leaves it, costs one more
+    request for them. They are written only when they changed (see `_write_owners`).
+
     Raises ValueError for a quarantined page, before anything is written: it lists no
     files, and a diff of it would remove every stored one.
     """
@@ -436,8 +543,13 @@ def process_changed(
         kind = "yanked" if yanked else "unyanked"
         version = version_from_filename(filename)
         ctx.delta.event(Event(name, incarnation, kind, version, filename, reason))
+    owners = None
     for version in _unseen(page.versions, _seen_versions(ctx.state, name, incarnation)):
-        _record_version(ctx, name, incarnation, version)
+        owners = _record_version(ctx, name, incarnation, version) or owners
+    if owners is None and page.files:
+        offered = (f.version for f in page.files if f.version and not f.yanked)
+        owners = _fetch_owners(ctx, name, latest_version(offered))
+    _write_owners(ctx, name, incarnation, owners, floor=page.serial)
 
 
 def process_new(
@@ -646,4 +758,5 @@ def process_projects(
         swept=ctx.swept,
         remaining=remaining,
         files_removed=ctx.files_removed,
+        owners=ctx.owners,
     )

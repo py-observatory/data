@@ -29,6 +29,7 @@ from run_helpers import (
     page,
     project_rows,
     release,
+    reply,
     versions_of,
     written,
 )
@@ -481,7 +482,7 @@ def test_changed_swept_project_records_every_kind_of_change(tmp_path):
     )
     fake.add(project_url("demo"), body=demo)
     # 2.0 has a record, and the JSON API has no page for 3.0 (a 404).
-    fake.add(version_url("demo", "2.0"), body=release("demo", "2.0"))
+    fake.add(version_url("demo", "2.0"), body=reply("demo", "2.0", 45, "ada"))
     day = Day(tmp_path, state, fake)
 
     report, rows = day.run(Root(CURSOR + 10, {"demo": 45}))
@@ -503,15 +504,17 @@ def test_changed_swept_project_records_every_kind_of_change(tmp_path):
         ("version", "demo", 1, "2.0", 1),
         ("record", "demo", 1, "2.0"),
         ("version", "demo", 1, "3.0", 0),
+        ("owners", "demo", 1, None, '{"Owner":["ada"]}'),
         ("serial", "demo", 45),
     ]
-    # Only the versions that the state had not seen are fetched.
+    # Only the versions that the state had not seen are fetched. The owners came with
+    # the record of 2.0.
     assert day.requested() == [
         project_url("demo"),
         version_url("demo", "2.0"),
         version_url("demo", "3.0"),
     ]
-    assert report == counts(changed=1, versions_fetched=2, files_removed=1)
+    assert report == counts(changed=1, versions_fetched=2, files_removed=1, owners=1)
     # The record is observed at the time of the run.
     records = day.conn.execute("SELECT version_raw, observed_at FROM release_records")
     assert records.fetchall() == [("2.0", OBSERVED_AT)]

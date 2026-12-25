@@ -14,7 +14,9 @@ are.
 
 A downloaded database is data from outside. Each is opened with obskit.sqlite.open_db
 against its stream's schema, which refuses one that lacks a table, and the stage reads
-the registry's through read-only attachments. Nothing in them is run.
+the registry's through read-only attachments. The registry's own functions open its
+databases, because those of the months before it kept owners lack a table that is no
+error. Nothing in them is run.
 """
 
 import shutil
@@ -238,7 +240,7 @@ def stage_registry(gh: GitHub, assets: list[Asset], workdir: Path) -> RegistrySt
     _log_free_disk(workdir, f"staging {pypi_registry.STREAM} starts")
     state_asset, *parts = assets
     [state] = fetch_assets(gh, [state_asset], workdir)
-    open_db(state, registry_store.STATE_SCHEMA).close()
+    registry_store.open_state(state).close()
     stage = workdir / _STAGE_DB
     with closing(open_db(stage, STAGE_SCHEMA, create=True)) as con:
         attach_read_only(con, state, "state")
@@ -255,7 +257,7 @@ def _stage_part(
     """Download the part `asset` into `workdir`, add what a build takes of it to the
     stage that `con` is open on, with the state attached as `state`, and delete it."""
     [part] = fetch_assets(gh, [asset], workdir)
-    open_db(part, registry_store.DELTA_SCHEMA).close()
+    registry_store.open_delta(part).close()
     attach_read_only(con, part, "part")
     con.execute(_SUM_FILES)
     con.execute(_KEEP_CURRENT_FILES)

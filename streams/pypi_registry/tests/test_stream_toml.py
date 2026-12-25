@@ -34,11 +34,13 @@ def test_stream_toml_gives_each_table_its_history_class():
         "files_current": "snapshot",
         "projects": "append",
         "versions_seen": "append",
+        "owners_current": "append",
         "files": "append",
         "versions": "append",
         "release_records": "append",
         "serials": "append",
         "swept": "append",
         "cursors": "append",
+        "owners": "append",
         "events": "events",
     }

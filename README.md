@@ -4,7 +4,7 @@ This repository publishes public data about every PyPI project, as SQLite databa
 
 ## Streams
 
-- [pypi-registry](streams/pypi_registry/README.md): the registry of PyPI: every project, its releases and files, which files are yanked and why, and the status of each project.
+- [pypi-registry](streams/pypi_registry/README.md): the registry of PyPI: every project, its releases and files, which files are yanked and why, who owns each project, and its status.
 - [osv-pypi](streams/osv_pypi/README.md): every advisory in OSV.dev that affects a PyPI project, vulnerabilities and malware reports.
 - [pypi-downloads](streams/pypi_downloads/README.md): how many times each PyPI project was downloaded on each UTC day, counted from PyPI's public BigQuery table.
 - [catalog](catalog/README.md): the three streams above read together into one database, with each project's releases, requirements, classifiers, events, advisories and downloads, and a search index.

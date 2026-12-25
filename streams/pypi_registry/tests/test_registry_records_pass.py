@@ -34,6 +34,7 @@ from run_helpers import (
     project_rows,
     publish_sets,
     release,
+    reply,
     restored_differences,
     versions_of,
     written,
@@ -184,17 +185,23 @@ def test_a_current_version_that_has_a_record_is_not_fetched(tmp_path):
     ]
     stream = Stream(tmp_path)
     stream.run(BOOTSTRAP, 100, {"alpha": 10, "beta": 20, "gamma": 30}, bootstrap=True)
-    stream.sweep(SWEPT_AT, pages=pages, releases=[("alpha", "2.0")])
+    stream.pypi.add(version_url("alpha", "2.0"), body=reply("alpha", "2.0", 10, "ada"))
+    stream.sweep(SWEPT_AT, pages=pages)
     stream.pypi.requests.clear()
+    stream.pypi.add(version_url("beta", "3.0"), body=reply("beta", "3.0", 20, "bob"))
     before = applied(stream)
 
     report = stream.records(RECORDED_AT)
 
+    # alpha has its record and its owners, and gamma has no release for PyPI to have a
+    # page of. beta is asked about for its owners alone.
     assert report == RecordsReport(
-        processed=3, recorded=0, missing=0, refused=0, left=0
+        processed=3, recorded=0, missing=0, refused=0, left=0, owners=1
     )
-    assert requested(stream) == []
-    assert written(stream.open(CURRENT, DELTA), before) == []
+    assert requested(stream) == [version_url("beta", "3.0")]
+    assert written(stream.open(CURRENT, DELTA), before) == [
+        ("owners", "beta", 1, None, '{"Owner":["bob"]}'),
+    ]
     assert versions_of(stream.open(CURRENT, STATE)) == [
         ("alpha", 1, "1.0", 0),
         ("alpha", 1, "2.0", 1),
@@ -417,6 +424,7 @@ def test_records_asks_for_another_run_while_work_is_left(tmp_path, monkeypatch, 
         "missing": 1,
         "refused": 0,
         "left": 1,
+        "owners": 0,
     }
     assert progress(stream) == ("beta", 1)
     assert list((tmp_path / "work").iterdir()) == [], "the work directory is removed"
@@ -435,6 +443,7 @@ def test_records_asks_for_another_run_while_work_is_left(tmp_path, monkeypatch, 
         "missing": 0,
         "refused": 0,
         "left": 0,
+        "owners": 0,
     }
     assert progress(stream) == (None, 0)
 
@@ -561,20 +570,18 @@ def test_a_run_that_stops_among_the_most_downloaded_leaves_no_place(tmp_path):
     names = ["alpha", "beta", "delta", "gamma"]
     stream = swept(tmp_path, [old_release(name, 10, "1.0") for name in names])
     publish_sets(stream, {2027: ["delta", "gamma"]})
+    for name in names:
+        stream.pypi.add(version_url(name, "1.0"), body=reply(name, "1.0", 10, "ada"))
 
     # There is time for one project. A place at delta would pass over alpha and beta.
-    report = stream.records(RECORDED_AT, releases=[("delta", "1.0")], max_seconds=0.5)
+    report = stream.records(RECORDED_AT, max_seconds=0.5)
 
     assert (report.processed, report.left) == (1, 3)
     assert progress(stream) == (None, 3)
 
     # The next run finishes the set, and then has time for the first of the others,
     # which is where it stops.
-    report = stream.records(
-        "2026-11-02T19:00:00Z",
-        releases=[("gamma", "1.0"), ("alpha", "1.0")],
-        max_seconds=1.5,
-    )
+    report = stream.records("2026-11-02T19:00:00Z", max_seconds=1.5)
 
     assert (report.processed, report.left) == (2, 1)
     assert progress(stream) == ("alpha", 1)
@@ -582,7 +589,7 @@ def test_a_run_that_stops_among_the_most_downloaded_leaves_no_place(tmp_path):
     # The set has had its turn, so a run that goes on from a place does not fetch it.
     stream.github.calls.clear()
 
-    report = stream.records("2026-11-02T20:00:00Z", releases=[("beta", "1.0")])
+    report = stream.records("2026-11-02T20:00:00Z")
 
     assert (report.processed, report.left) == (1, 0)
     assert progress(stream) == (None, 0)

@@ -68,6 +68,7 @@ DELTA_TABLES = (
     "cursors",
     "events",
     "files",
+    "owners",
     "release_records",
     "serials",
     "swept",
@@ -127,6 +128,7 @@ def test_bootstrap_publishes_state_base_and_manifest(tmp_path, monkeypatch):
     assert state_entry.tables == {
         "files_current": TableInfo(0, "snapshot"),
         "meta": TableInfo(3, "snapshot"),
+        "owners_current": TableInfo(0, "append"),
         "projects": TableInfo(3, "append"),
         "versions_seen": TableInfo(0, "append"),
     }
@@ -145,6 +147,7 @@ def test_bootstrap_publishes_state_base_and_manifest(tmp_path, monkeypatch):
         "projects": 3,
         "swept": 0,
         "unswept": 3,
+        "owners": 0,
         "remaining": 0,
         "bootstrap_at": "2026-11-02T06:00:00Z",
         # No records run has run, so nothing is known of what the pass has left.
@@ -232,6 +235,7 @@ def test_second_run_records_changes(tmp_path):
         "cursors": 1,
         "events": 0,
         "files": 1,
+        "owners": 0,
         "release_records": 1,
         "serials": 1,
         "swept": 1,
@@ -242,6 +246,7 @@ def test_second_run_records_changes(tmp_path):
         "projects": 3,
         "swept": 1,
         "unswept": 2,
+        "owners": 0,
         "remaining": 0,
         "bootstrap_at": "2026-11-02T06:00:00Z",
         "records_after": None,
@@ -374,6 +379,7 @@ def test_month_close_builds_month_part_and_new_base(tmp_path):
         "projects": 4,
         "swept": 3,
         "unswept": 1,
+        "owners": 0,
         "remaining": 0,
         "bootstrap_at": "2026-11-27T06:00:00Z",
         "records_after": None,
