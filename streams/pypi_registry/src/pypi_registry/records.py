@@ -1,4 +1,5 @@
-"""Release records: what is kept of one release's metadata.
+"""Release records: what is kept of one release's metadata, and the owners of its
+project, which come in the same reply.
 
 PyPI serves a release's metadata at `/pypi/<project>/<version>/json`. A release does not
 change, so it is read once and kept as one record. Records go into monthly parts that are
@@ -9,6 +10,10 @@ never replaced, so two rules hold for every record:
 - It has no email address, written plainly or hidden as in `jane [at] x [dot] org`.
   The names of people are kept.
 
+The owners are the accounts that hold a role on the project, and the organization that
+it belongs to. They are of the project and not of the release, and they change, so they
+are kept apart from the record (see `project_owners`).
+
 A reply is data from outside. It is read as JSON and never run, and a value of the wrong
 shape raises ValueError: a guess at a value would be stored as a fact. Keys that this
 module does not name are ignored, because the API gains keys over time.
@@ -16,6 +21,7 @@ module does not name are ignored, because the API gains keys over time.
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -74,6 +80,19 @@ RECORD_COLUMNS: tuple[str, ...] = (
 
 # What a message calls the document that a record is made from.
 _WHAT = "a release's JSON"
+
+# The name of an account or of an organization, as PyPI's own database holds them to it.
+# No email address has this form.
+_ACCOUNT = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?")
+
+
+@dataclass(frozen=True)
+class Owners:
+    """Who controls a project, as one reply gives it."""
+
+    organization: str | None  # the name of the organization that the project is in
+    roles: str  # compact JSON: each role with its accounts, both in order
+    serial: int  # the project's serial when the reply was made
 
 
 @dataclass(frozen=True)
@@ -303,3 +322,54 @@ def release_record(
         "source": "json-api",
         "observed_at": observed_at,
     }
+
+
+def _account(value: object, path: str) -> str:
+    """The name of an account or of an organization."""
+    if not isinstance(value, str) or not _ACCOUNT.fullmatch(value):
+        raise _refuse(_WHAT, path, "the name of an account", value)
+    return value
+
+
+def project_owners(document: dict) -> Owners | None:
+    """The owners of the project that `document`, a page of the JSON API, is about, or
+    None when it does not give them.
+
+    A project that no account has a role on has no roles, which is `{}`. That is not the
+    same as a reply that says nothing of the owners. The accounts are in order, and so
+    are the roles, so the same owners always give the same text.
+
+    Raises ValueError for owners of the wrong shape, naming the value, and for owners
+    with no `last_serial`, without which an old copy of the page could not be told.
+    """
+    if "ownership" not in document:
+        return None
+    given = document["ownership"]
+    if not isinstance(given, dict):
+        raise _refuse(_WHAT, "ownership", "an object", given)
+    organization = given.get("organization")
+    if organization is not None:
+        organization = _account(organization, "ownership.organization")
+    entries = given.get("roles")
+    if not isinstance(entries, list):
+        raise _refuse(_WHAT, "ownership.roles", "a list", entries)
+    roles: dict[str, set[str]] = {}
+    for index, entry in enumerate(entries):
+        path = f"ownership.roles[{index}]"
+        if not isinstance(entry, dict):
+            raise _refuse(_WHAT, path, "an object", entry)
+        role = entry.get("role")
+        if not isinstance(role, str) or not role:
+            raise _refuse(_WHAT, f"{path}.role", "a non-empty string", role)
+        user = _account(entry.get("user"), f"{path}.user")
+        roles.setdefault(role, set()).add(user)
+    serial = document.get("last_serial")
+    if type(serial) is not int:  # a bool is not a serial
+        raise _refuse(_WHAT, "last_serial", "an integer", serial)
+    return Owners(
+        organization=organization,
+        roles=_compact(
+            {role: sorted(users) for role, users in roles.items()}, sort_keys=True
+        ),
+        serial=serial,
+    )

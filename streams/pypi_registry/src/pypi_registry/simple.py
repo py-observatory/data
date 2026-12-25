@@ -50,6 +50,12 @@ def version_url(name: str, version: str) -> str:
     return f"https://pypi.org/pypi/{name}/{quote(version, safe='')}/json"
 
 
+def project_json_url(name: str) -> str:
+    """The JSON API page of a project, from its canonical name. It lists the files of
+    every release, so the page of one release is much the smaller."""
+    return f"https://pypi.org/pypi/{name}/json"
+
+
 @dataclass(frozen=True)
 class Root:
     """The index as `/simple/` lists it."""

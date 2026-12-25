@@ -725,6 +725,55 @@ def test_a_database_that_lacks_a_table_is_refused(
         staged(gh, manifest, workdir)
 
 
+def test_databases_from_before_the_registry_kept_owners_are_staged(
+    gh, tmp_path, workdir
+):
+    # The parts of the months that closed before December 2026 are never replaced, so
+    # they will always lack the table of the owners. The state lacks it until the
+    # registry's next run.
+    made = tmp_path / "made"
+    made.mkdir()
+    files, entries = [], []
+    for name, schema, table, period in [
+        ("pypi-registry-state.db", STATE_SCHEMA, "owners_current", None),
+        ("pypi-registry-delta-open.db", DELTA_SCHEMA, "owners", "2026-11-02"),
+    ]:
+        with closing(open_db(made / name, schema, create=True)) as con:
+            con.execute(f"DROP TABLE {table}")
+            if table == "owners":
+                con.execute(
+                    "INSERT INTO events (seq, name, incarnation, kind) "
+                    "VALUES (1, 'demo', 1, 'created')"
+                )
+            con.commit()
+        packed, entry = prepare_asset(
+            made / name,
+            made,
+            tag="pypi-registry-current",
+            role="state",
+            classes=dict.fromkeys(table_counts(made / name), "append"),
+            period=period,
+        )
+        files.append(packed)
+        entries.append(entry)
+    manifest = Manifest(
+        stream="pypi-registry",
+        producer=producer(REPO),
+        generated_at="2026-11-02T00:00:00Z",
+        complete=True,
+        coverage={},
+        data_through=Watermark("20261102", "serial"),
+        cursor=None,
+        licences=[],
+        assets=entries,
+    )
+    publish_current(gh, "pypi-registry", files, manifest, bootstrap=True)
+
+    stage = staged(gh, manifest, workdir)
+
+    assert select(stage.stage, "SELECT name, kind FROM events") == [("demo", "created")]
+
+
 def test_the_stage_tables_match_the_registrys(tmp_path):
     with (
         closing(open_db(tmp_path / "stage.db", STAGE_SCHEMA, create=True)) as stage,
