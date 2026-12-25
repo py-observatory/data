@@ -199,11 +199,16 @@ def fetch_assets(
     compressing the expansion again could give other bytes. A file that is not a
     `.zst` is checked as it is, and its own path is returned. No release is changed.
 
-    Every asset is found, by its tag and its name, before any is downloaded. Raises
-    PriorStateError when a tag has no release (GitHub answers 404), when a release
-    holds no asset of the name, and when a downloaded or expanded file does not match
-    its entry. Every other error propagates. Raises ValueError, before any request,
-    when two entries share a name, because both would be downloaded to one path.
+    Every asset is found, by its tag, its name and its sha256, before any is
+    downloaded. Another job may publish a stream after its manifest was read, and what
+    the manifest names is then found in the copies that the publish set aside (see
+    `_find_source`), until the stream's next publish deletes them.
+
+    Raises PriorStateError when a tag has no release (GitHub answers 404), when a
+    release holds no copy of an asset with the entry's sha256, and when a downloaded or
+    expanded file does not match its entry. Every other error propagates. Raises
+    ValueError, before any request, when two entries share a name, because both would
+    be downloaded to one path.
     """
     repeated = _repeated([asset.name for asset in assets])
     if repeated:
@@ -223,12 +228,7 @@ def fetch_assets(
                     f"holds {asset.name}"
                 ) from exc
             listings[asset.tag] = {held["name"]: held for held in gh.assets(release)}
-        source = listings[asset.tag].get(asset.name)
-        if source is None:
-            raise PriorStateError(
-                f"{asset.tag} holds no {asset.name}, which the manifest lists in it"
-            )
-        sources.append(source)
+        sources.append(_find_source(asset, listings[asset.tag]))
     return [
         _fetch_asset(gh, asset, source, workdir, keep_download=keep_downloads)
         for asset, source in zip(assets, sources, strict=True)
@@ -558,7 +558,8 @@ def _find_source(asset: Asset, listed: dict[str, dict]) -> dict:
 
     The digest decides, and not the name. A publish stopped between two renames leaves
     `<name>` holding the new bytes while `manifest.json` still names the old ones,
-    which are then in `swap-prev-<name>`.
+    which are then in `swap-prev-<name>`. A publish that ends after a reader took the
+    manifest leaves the reader's bytes there too.
     """
     digest = f"sha256:{asset.asset_sha256}"
     names = [asset.name, _SWAP_PREV + asset.name, _SWAP_NEXT + asset.name]

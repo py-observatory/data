@@ -579,11 +579,9 @@ def _fetch_serving(gh: GitHub, prior: Manifest, workdir: Path) -> str | None:
     `fetch_assets`). Returns None when it is there, and otherwise why there is none to
     update, which makes the run build it afresh.
 
-    The manifest lists none before the stream kept one. The release may hold other
-    bytes under its name (PriorStateError) when a publish stopped between renaming the
-    serving database and renaming the manifest, and only a later publish puts the
-    release back (see `publish_current`), so a run that failed here would never publish
-    again. A partial download is deleted. Every other error propagates."""
+    The manifest lists none before the stream kept one. One that does not match its
+    entry (PriorStateError) can be made again from the published counts, so it does not
+    stop the run. A partial download is deleted. Every other error propagates."""
     asset = current_asset(prior, SERVING_ASSET)
     if asset is None:
         return f"the prior manifest lists no {SERVING_ASSET}"
