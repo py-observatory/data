@@ -11,7 +11,7 @@ Counting a day means reading the whole of its partition, which is too much for a
 
 Every counted day, whether it was due or part of the backfill, goes into the run's open delta, so each day is published in the month in which it was counted. Each row carries its `day`, so a reader loses nothing.
 
-Days start on 2016-01-22, the first in the table. Day D is counted on D+2 UTC or later. Two breaks in the series are recorded in the `breaks` table: days before 2018-07-26 are undercounted, and from 2026-08-24 PyPI no longer counts PEP 658 metadata fetches, which brought counts down by 35 to 37%.
+Days start on 2016-01-22, the first in the table. Day D is counted on D+2 UTC or later. The days from launch on are counted as they come due. The days before it are the backfill, which counts one day of each month first and then every other day (see "The samples"). Two breaks in the series are recorded in the `breaks` table: days before 2018-07-26 are undercounted, and from 2026-08-24 PyPI no longer counts PEP 658 metadata fetches, which brought counts down by 35 to 37%.
 
 A download made by a mirror client is counted separately. The mirror clients are `bandersnatch`, `z3c.pypimirror`, `Artifactory` and `devpi`, matched exactly against `details.installer.name`. The stream stores `mirror_downloads`, and downloads without mirrors is `downloads - mirror_downloads`.
 
@@ -26,6 +26,14 @@ The history class of each table is in `stream.toml`.
 - `spend` (state, snapshot): for each billing month, the cost and the budget that the newest budget notification reported, and when it was sent.
 - `clearances` (state, snapshot): for each billing month whose spend a person has cleared, the `cost` that was cleared, the `reason` they gave and `cleared_at` (see "Clearing a spend hold").
 - `counts` (delta only, append): `project_id`, `day`, `downloads` and `mirror_downloads`, keyed by the project and the day. The state holds no counts: they are in the deltas and in the months' merged databases. A day counted twice in one month would break the merge loudly, and so cannot be counted twice without notice.
+
+### The samples
+
+Counting every day back to 2016 inside the free tier takes years, so the backfill begins with one day of each month that has no counted day, from the month before launch back to February 2016. It then counts every other day before launch, newest first. The day is the month's second Wednesday. January 2016 has no sample, because PyPI's table begins after its second Wednesday.
+
+A month with a sample has `days` = 1 in the serving database's `months`, and its `monthly` rows are the downloads of that one day. They are not the month's total. To compare it with a whole month, scale it: a project's downloads on the day, times the downloads of all of PyPI in the month over those on the day. Tried on the top 15,000 projects in October and November 2026, that came within 12% of the true month for half of the projects and within 44% for nine in ten. A Saturday or a Sunday did about twice as badly. The stream does not publish PyPI's total for a month that it has only sampled. BigQuery's `INFORMATION_SCHEMA.PARTITIONS` gives the rows of each day, which is that total.
+
+The manifest's coverage gives `samples_left`, how many months still wait for theirs, and `backfill_left`, how many days before `first_day` are not counted. `first_day` is still the start of the unbroken run of counted days up to launch, so a sample does not move it.
 
 ### The serving database
 

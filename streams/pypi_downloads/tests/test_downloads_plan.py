@@ -16,6 +16,8 @@ from pypi_downloads.plan import (
     latest_due,
     notices_quiet,
     refusal,
+    sample_day,
+    sample_days,
     spend_from,
     uncleared,
 )
@@ -70,12 +72,66 @@ def test_forward_days_fill_gaps_oldest_first():
 
 
 def test_backfill_walks_back_from_launch_and_stops_at_the_first_day():
-    days = backfill_days({date(2026, 11, 8)}, date(2026, 11, 9))
+    launch = date(2026, 11, 9)
+    sampled = set(sample_days(set(), launch))
+    days = backfill_days({date(2026, 11, 8)} | sampled, launch)
     assert next(days) == date(2026, 11, 7)
     assert next(days) == date(2026, 11, 6)
     everything = list(backfill_days(set(), date(2016, 1, 25)))
     assert everything == [date(2016, 1, 24), date(2016, 1, 23), FIRST_DAY]
     assert list(backfill_days(set(), FIRST_DAY)) == []
+
+
+def test_the_sample_day_is_the_second_wednesday():
+    # The month begins on a Wednesday, the day after one, and the day before one.
+    assert sample_day(2026, 7) == date(2026, 7, 8)
+    assert sample_day(2026, 10) == date(2026, 10, 14)
+    assert sample_day(2026, 9) == date(2026, 9, 9)
+    assert sample_day(2024, 2) == date(2024, 2, 14)
+    for number in range(1, 13):
+        day = sample_day(2025, number)
+        assert (day.weekday(), day.month) == (2, number)
+        assert 8 <= day.day <= 14
+
+
+def test_samples_go_back_a_month_at_a_time_to_the_first_whole_month():
+    days = list(sample_days(set(), date(2026, 11, 9)))
+    # November holds the launch day, and PyPI's table begins after January 2016's
+    # second Wednesday.
+    assert days[:3] == [date(2026, 10, 14), date(2026, 9, 9), date(2026, 8, 12)]
+    assert days[-1] == date(2016, 2, 10)
+    assert len(days) == 10 * 12 + 9
+    assert days == sorted(days, reverse=True)
+
+
+def test_a_month_with_a_counted_day_needs_no_sample():
+    # September is counted from the 3rd on, and one day of July is.
+    counted = {date(2026, 9, 3), date(2026, 9, 30), date(2026, 7, 31)}
+    days = sample_days(counted, date(2026, 10, 1))
+    assert [next(days), next(days)] == [date(2026, 8, 12), date(2026, 6, 10)]
+
+
+def test_the_backfill_takes_the_samples_and_then_every_day_newest_first():
+    launch = date(2016, 4, 20)
+    days = list(backfill_days(set(), launch))
+    assert days[:4] == [
+        date(2016, 3, 9),
+        date(2016, 2, 10),
+        date(2016, 4, 19),
+        date(2016, 4, 18),
+    ]
+    # Each day comes once, the samples included.
+    every = [
+        launch - timedelta(days=n) for n in range(1, (launch - FIRST_DAY).days + 1)
+    ]
+    assert sorted(days, reverse=True) == every
+    assert days[2:] == [day for day in every if day not in days[:2]]
+
+    # What was counted between two runs is not taken again, and the order goes on.
+    counted = {date(2016, 3, 9)}
+    assert next(backfill_days(counted, launch)) == date(2016, 2, 10)
+    counted = {date(2016, 3, 9), date(2016, 2, 10), date(2016, 4, 19)}
+    assert next(backfill_days(counted, launch)) == date(2016, 4, 18)
 
 
 def test_the_billing_month_is_pacific():

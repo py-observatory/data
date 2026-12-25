@@ -18,12 +18,13 @@ the run then starts no more days.
 The first run, the bootstrap, counts one day, the newest that is due, which is the
 launch day, and writes the known breaks in the series. Every later run counts the days
 from launch on that are due and not yet counted, oldest first, and then the backfill:
-the days before launch, newest first, back to the first day of PyPI's table. Before
-each day it asks the budget guard (`plan.refusal`). No counting starts once the budget
-shows any spend above $0, in any billing month, that a person has not cleared, or once
-the next execution could take a measure of the free tier to 98%, and the backfill
-starts only below the budget line and with a recent budget notification. A run also
-stops starting days once its time is up.
+one day of each month before launch that has none, and then every other day before
+launch, both newest first, back to the first day of PyPI's table (see
+`plan.backfill_days`). Before each day it asks the budget guard (`plan.refusal`). No
+counting starts once the budget shows any spend above $0, in any billing month, that a
+person has not cleared, or once the next execution could take a measure of the free tier
+to 98%, and the backfill starts only below the budget line and with a recent budget
+notification. A run also stops starting days once its time is up.
 
 A person clears a spend by giving the run a reason (`--override-reason`), once they have
 looked at the billing report. The run then records a clearance of each month's cost as
@@ -99,6 +100,7 @@ from pypi_downloads.plan import (
     latest_due,
     notices_quiet,
     refusal,
+    sample_days,
     spend_from,
     uncleared,
 )
@@ -550,8 +552,9 @@ def _summary(
     The coverage gives the launch day, the first day of the unbroken run of counted
     days that ends at it, the newest day counted, the number of days counted, the days
     from launch on that are due and not counted, the days before the first day that
-    are left to the backfill, and the projects. The data is complete when the backfill
-    has reached the first day of PyPI's table and no day after launch is missing.
+    are left to the backfill, how many of those are the samples that it takes first (see
+    `plan.sample_days`), and the projects. The data is complete when the backfill has
+    reached the first day of PyPI's table and no day after launch is missing.
     """
     counted = _counted(state)
     first = _run_end(counted, launch, -_DAY)
@@ -563,7 +566,8 @@ def _summary(
         "last_day": max(counted, default=launch).isoformat(),
         "days": len(counted),
         "forward_missing": missing,
-        "backfill_left": (first - FIRST_DAY).days,
+        "backfill_left": sum(1 for _ in backfill_days(counted, launch)),
+        "samples_left": sum(1 for _ in sample_days(counted, launch)),
         "projects": projects,
     }
     through = Watermark(_run_end(counted, launch, _DAY).isoformat(), "day")
@@ -903,8 +907,8 @@ def run_once(
     read fails, and measures what the billing month has used.
 
     Then it takes the days from launch on that are due and not counted, oldest first,
-    and the backfill, newest first, one at a time (see `_take`). Before each it asks
-    the guard (`plan.refusal`), and it measures the usage again after each that an
+    and the backfill (see `plan.backfill_days`), one at a time (see `_take`). Before
+    each it asks the guard (`plan.refusal`), and it measures the usage again after each that an
     execution counted, at the time then (see `_wall`). It stops at a refusal, at a day
     that failed, and once `max_seconds` from its start on `clock` have passed.
 

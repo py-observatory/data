@@ -301,7 +301,8 @@ CREATE TABLE download_break (
 
 -- How far the counted history reaches, as the stream's manifest says, in one row. Days
 -- are YYYY-MM-DD. `launch` is the first day that the stream counted, and it counts
--- forward from there and back towards 2016-01-22, the first day of PyPI's table:
+-- forward from there, and then one day of each earlier month before it fills in the
+-- rest back to 2016-01-22, the first day of PyPI's table:
 -- `first_day` is the start of the unbroken run of counted days that ends at launch,
 -- `last_day` the newest day counted, `days` how many days are counted, and
 -- `backfill_left` how many days before `first_day` are left to count. The window of
