@@ -42,15 +42,16 @@ added or a status changed, so none of the files that it records is exact.
 versions of the releases from before the bootstrap without their records, so most
 projects lack the record of the release that they are at, which holds what a project
 says of itself: its summary, its licence and its requirements. The records pass reads
-that record, from the JSON API, for each project that may lack it, in name order and a
-time budget at a time, at the sweep's pace (`_record_projects`). It writes the record
-alone, and applying it marks the version as recorded (see `store.apply_delta`). A reply
-that makes no record is counted as refused and passed over, so one release that the
-parser cannot read does not stop the pass. Like the sweep, it reads no root and keeps
-the prior manifest's `data_through`, `cursor` and backlog. Its coverage says where it
-stopped (`records_after`) and how many projects are left after that (`records_left`), so
-that the next records run goes on from there, and every other run carries both on as
-they were.
+that record, from the JSON API, for each project that may lack it, a time budget at a
+time and at the sweep's pace (`_record_projects`). It comes to the most downloaded
+projects first and then to the others, each in name order. It writes the record alone,
+and applying it marks the version as recorded (see `store.apply_delta`). A reply that
+makes no record is counted as refused and passed over, so one release that the parser
+cannot read does not stop the pass. Like the sweep, it reads no root and keeps the prior
+manifest's `data_through`, `cursor` and backlog. Its coverage says where it stopped
+(`records_after`) and how many projects are left after that (`records_left`), so that
+the next records run goes on from there, and every other run carries both on as they
+were.
 
 The status pass is the daily run's. Archiving a project moves no serial, so the root
 never shows it. The downloads stream publishes the set of the most downloaded projects
@@ -184,9 +185,9 @@ _DELTA_ASSET = f"{OPEN_DELTA_DB}.zst"
 # are filled with INACTIVE.
 _ACTIVE = f"status NOT IN ({', '.join('?' * len(INACTIVE))})"
 # The keys of the coverage that give the records pass's progress: the name of the last
-# project that a records run came to, null before any records run and after one that
-# came to the end of the list, and how many projects that may lack a record come after
-# it.
+# project that a records run came to in name order, null before any records run, while
+# the pass is among the most downloaded projects and after a run that came to the end of
+# the list, and how many projects that may lack a record are left.
 _RECORDS_PROGRESS = ("records_after", "records_left")
 # The slices of the most downloaded projects that the status pass reads, one in each
 # daily run that reads its slice to the end. GitHub fires two or three of the tick's
@@ -245,8 +246,8 @@ class RecordsReport:
     `recorded` got the record of their current release, `missing` are those whose
     record PyPI does not have (404 or 410), and `refused` those whose reply made no
     record that could be kept, for which nothing was written. The rest had nothing to
-    ask for. `left` counts the projects after the last one that it came to that may
-    still lack a record, and is 0 when it came to the end of the list.
+    ask for. `left` counts the projects that it did not come to and that may still
+    lack a record, and is 0 when it came to the end of the list.
     """
 
     processed: int
@@ -1310,7 +1311,7 @@ def sweep(
     return _report(processed, requests=http.requests - requests, failures=failures)
 
 
-# The projects that the records pass comes to, in name order: those that are neither
+# The projects that the records pass comes to, by name: those that are neither
 # removed nor quarantined, whose page a run has read in full, and that hold a version of
 # their incarnation without a record. Only the names after the pass's place are taken,
 # and every name when it has none. The marks are filled with INACTIVE, then the place
@@ -1333,14 +1334,18 @@ def _record_projects(
     delta: Delta,
     http: Http,
     *,
+    first: set[str],
     after: str | None,
     deadline: float,
     clock: Callable[[], float],
 ) -> tuple[RecordsReport, str | None]:
-    """Come to each project that may lack the record of its current release, in name
-    order after `after`, until `clock()` reaches `deadline`, and write the record when
-    it does lack it (see `process.record_current`). Returns the report, and the name of
-    the last project that it came to, or None when it came to none.
+    """Come to each project that may lack the record of its current release, until
+    `clock()` reaches `deadline`, and write the record when it does lack it (see
+    `process.record_current`). It takes the projects after `after`, those that `first`
+    names and then the others, each in name order. Returns the report, and the pass's
+    place: the last of the others that it came to, or None when it came to none. A
+    project of `first` leaves no place, because the others before it by name are still
+    to come.
 
     A project is a candidate while any version of it lacks a record, and most keep an
     old version without one for good, so the pass comes to most projects only to find
@@ -1351,13 +1356,16 @@ def _record_projects(
     """
     ctx = Context(state, delta, http, bootstrap_at(state))
     lacking = state.execute(_LACKING_RECORDS, (*INACTIVE, after, after)).fetchall()
+    # The sort is stable, so each part stays in name order.
+    lacking.sort(key=lambda project: project[0] not in first)
     outcomes: Counter[str] = Counter()
     last = None
     for name, incarnation in lacking:
         if clock() >= deadline:
             break
         outcomes[record_current(ctx, name, incarnation)] += 1
-        last = name
+        if name not in first:
+            last = name
     processed = outcomes.total()
     report = RecordsReport(
         processed=processed,
@@ -1367,6 +1375,21 @@ def _record_projects(
         left=len(lacking) - processed,
     )
     return report, last
+
+
+def _records_first(gh: GitHub, workdir: Path) -> set[str]:
+    """The most downloaded projects (see `top_names`), which the records pass comes to
+    first. A set that cannot be read costs the pass only its order, so it is logged and
+    the pass goes in name order."""
+    try:
+        return set(top_names(gh, workdir))
+    except _TOP_NAMES_ERRORS as error:
+        print(
+            f"The records pass goes in name order, because the most downloaded "
+            f"projects cannot be read: {error}",
+            file=sys.stderr,
+        )
+        return set()
 
 
 def records(
@@ -1385,17 +1408,22 @@ def records(
     It goes on from the last publish as the sweep does, and reads no root. The stream
     must have published already, and its manifest must list the state and the open
     delta (PriorStateError). It rolls over (see `_roll_over`), comes to each project
-    that may lack the record of its current release, in name order after the place
-    where the last records run stopped, until `max_seconds` from its start on `clock`
-    have passed (see `_record_projects`), and applies the delta. It then publishes as
+    that may lack the record of its current release until `max_seconds` from its start
+    on `clock` have passed (see `_record_projects`), and applies the delta. A pass comes
+    to the most downloaded projects first (see `_records_first`) and then to the others
+    in name order, and a run goes on after the place where the last records run stopped
+    among those. It then publishes as
     the sweep does, and its manifest keeps the `data_through`, the `cursor` and the
     backlog of the prior one, because no root was read, and the status pass's slice.
 
     Its coverage gives the pass's place, `records_after`: the last project that it came
-    to, or null when it came to the end of the list, so that the next records run starts
-    again from the first name. Until then a project whose record PyPI does not have, or
-    whose reply the run refused, is not asked for again. `records_left` is the report's
-    `left`. Every other run carries both on from the prior manifest.
+    to in name order, or null when it came to the end of the list, so that the next
+    records run starts again from the beginning. It is null as well while the pass is
+    among the most downloaded projects, and the next run then comes to those that still
+    lack a record. A project whose record PyPI does not have, or whose reply the run
+    refused, is not asked for again before the pass starts again, except that one of the
+    most downloaded is asked for once more when its name comes. `records_left` is the
+    report's `left`. Every other run carries both on from the prior manifest.
 
     A gate failure raises GateError. The run takes no override reason, as the sweep
     takes none. Every other error propagates as well, a failed request among them, and
@@ -1420,6 +1448,7 @@ def records(
     backlog = _backlog(prior)
     progress = _progress(prior)
     after = progress["records_after"]
+    first = _records_first(gh, workdir) if after is None else set()
     added = _roll_over(gh, workdir, prior, resume.carried, today)
     with (
         closing(open_db(workdir / STATE_DB, STATE_SCHEMA)) as state,
@@ -1427,10 +1456,17 @@ def records(
     ):
         delta = Delta(conn, moment, first_seq=resume.applied + 1)
         report, last = _record_projects(
-            state, delta, http, after=after, deadline=deadline, clock=clock
+            state,
+            delta,
+            http,
+            first=first,
+            after=after,
+            deadline=deadline,
+            clock=clock,
         )
         # The end of the list leaves no place, so that the next run starts again from
-        # the first name. A run that came to no project keeps the place it had.
+        # the beginning. A run that came to no project in name order keeps the place it
+        # had.
         if not report.left:
             place = None
         else:
