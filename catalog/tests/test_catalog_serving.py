@@ -214,6 +214,9 @@ def a_registry(gh, tmp_path, *, day: str = FIRST) -> StreamInput:
     wheel = "foo-1.1-py3-none-any.whl"
     foo["files"].append({**foo["files"][1], "filename": wheel, "has_provenance": 1})
     foo["files_current"].append({"name": "foo", "filename": wheel})
+    foo["owners_current"] = [
+        {"name": "foo", "organization": "acme", "roles": '{"Owner":["ada"]}'}
+    ]
     return registry_input(
         gh,
         tmp_path,

@@ -163,6 +163,35 @@ CREATE TABLE project_classifier (
 ) WITHOUT ROWID;
 CREATE INDEX project_classifier_by_classifier ON project_classifier (classifier_id, project_id);
 
+-- Who controls each project on PyPI, of the projects that are neither removed nor
+-- quarantined. A project has a row in `project_ownership` once the registry has read its
+-- owners, with the organization that it belongs to, or NULL when it is in none. One with
+-- no row has not been read. The accounts that have a role on it are in
+-- `project_account`, which has none for some projects that an organization owns. An
+-- account and an organization are listed only when they have a project here, and each is
+-- numbered in name order, for this build only.
+CREATE TABLE organization (
+    organization_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE          -- as PyPI writes it
+);
+CREATE TABLE project_ownership (
+    project_id INTEGER PRIMARY KEY,
+    organization_id INTEGER
+);
+CREATE INDEX project_ownership_by_organization ON project_ownership (organization_id)
+    WHERE organization_id IS NOT NULL;
+CREATE TABLE account (
+    account_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE          -- the PyPI username
+);
+CREATE TABLE project_account (
+    project_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    role TEXT NOT NULL,                -- Owner or Maintainer, as PyPI writes it
+    PRIMARY KEY (project_id, account_id, role)
+) WITHOUT ROWID;
+CREATE INDEX project_account_by_account ON project_account (account_id, project_id);
+
 -- Projects that are neither removed nor quarantined, by licence expression.
 CREATE TABLE licence (
     licence TEXT PRIMARY KEY,
@@ -349,6 +378,10 @@ SOURCED: dict[str, tuple[str, ...]] = {
         "requirement",
         "classifier",
         "project_classifier",
+        "organization",
+        "project_ownership",
+        "account",
+        "project_account",
         "licence",
         "growth",
         "event",

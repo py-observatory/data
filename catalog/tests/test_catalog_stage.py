@@ -725,22 +725,19 @@ def test_a_database_that_lacks_a_table_is_refused(
         staged(gh, manifest, workdir)
 
 
-def test_databases_from_before_the_registry_kept_owners_are_staged(
-    gh, tmp_path, workdir
-):
+def test_deltas_from_before_the_registry_kept_owners_are_staged(gh, tmp_path, workdir):
     # The parts of the months that closed before December 2026 are never replaced, so
-    # they will always lack the table of the owners. The state lacks it until the
-    # registry's next run.
+    # they will always lack the table of the owners.
     made = tmp_path / "made"
     made.mkdir()
     files, entries = [], []
     for name, schema, table, period in [
-        ("pypi-registry-state.db", STATE_SCHEMA, "owners_current", None),
+        ("pypi-registry-state.db", STATE_SCHEMA, None, None),
         ("pypi-registry-delta-open.db", DELTA_SCHEMA, "owners", "2026-11-02"),
     ]:
         with closing(open_db(made / name, schema, create=True)) as con:
-            con.execute(f"DROP TABLE {table}")
-            if table == "owners":
+            if table is not None:
+                con.execute(f"DROP TABLE {table}")
                 con.execute(
                     "INSERT INTO events (seq, name, incarnation, kind) "
                     "VALUES (1, 'demo', 1, 'created')"

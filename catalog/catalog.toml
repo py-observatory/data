@@ -10,7 +10,7 @@ pin_wait_hours = 24   # a day's pin waits this long after the day for a stream t
 download_daily_years = 2
 
 [streams.pypi-registry]
-tables = ["projects", "versions_seen", "files_current", "files", "release_records", "events"]
+tables = ["projects", "versions_seen", "files_current", "owners_current", "files", "release_records", "events"]
 stale_after_hours = 30
 
 [streams.osv-pypi]

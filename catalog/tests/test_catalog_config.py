@@ -186,6 +186,7 @@ def test_load_config_reads_the_admitted_streams():
                 "projects",
                 "versions_seen",
                 "files_current",
+                "owners_current",
                 "files",
                 "release_records",
                 "events",
